@@ -577,5 +577,47 @@ function amPaint(v){
             js=fixed.split("<script>",1)[1].split("</script>",1)[0]
             subprocess.run([node,"--check","-"],input=js,text=True,check=True)
 
+class MaintenanceGuardTests(unittest.TestCase):
+    def setUp(self):
+        import ast
+        import math
+        path=Path(__file__).resolve().parents[1]/"tools/install-adaptive-preview.py"
+        tree=ast.parse(path.read_text())
+        node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="idle_evidence")
+        ns={"math":math}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),str(path),"exec"),ns)
+        self.guard=ns["idle_evidence"]
+        self.snapshot=dict(compinfo=[0,0],error=0,threeway="CH",tempzone="normal")
+        for key in ("defrost","dhw_heating","dhw_ondemand","ch_cooling","antifreeze",
+                    "antifreeze_custom","heater","service_set_pump","service_set_heater",
+                    "anti_legionella_active","dhw_heater_assist_active"):
+            self.snapshot[key]="off"
+        self.rows=[]
+        for t in (40,70,100):
+            self.rows.extend([(t,"snapshot",dict(self.snapshot)),
+                              (t,"maintenance",dict(idle=True,fact=0,fset=0,frame=t-2))])
+
+    def test_idle_only(self):
+        self.assertTrue(self.guard(self.rows,102))
+        self.assertFalse(self.guard(self.rows,136))
+        self.assertFalse(self.guard(self.rows[:-2],102))
+        self.rows[-1][2]["frame"]=68
+        self.assertFalse(self.guard(self.rows,102))
+        self.assertFalse(self.guard(self.rows,102,confirmed=True))
+
+    def test_running_and_priorities_veto(self):
+        for key,value in (("compinfo",[0,40]),("compinfo",[40,0]),("defrost","on"),
+                          ("dhw_heating","on"),("heater","on"),("error",117)):
+            with self.subTest(key=key,value=value):
+                rows=self.rows[:-2]+[(100,"snapshot",dict(self.snapshot,**{key:value})),self.rows[-1]]
+                self.assertFalse(self.guard(rows,102))
+                self.assertFalse(self.guard(rows,102,confirmed=True))
+
+    def test_bootstrap_requires_explicit_confirmation(self):
+        rows=[r for r in self.rows if r[1]=="snapshot"]
+        self.assertFalse(self.guard(rows,102))
+        self.assertTrue(self.guard(rows,102,confirmed=True))
+        self.assertFalse(self.guard(rows,150,confirmed=True))
+
 if __name__ == "__main__":
     unittest.main()
