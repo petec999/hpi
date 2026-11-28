@@ -1327,7 +1327,15 @@ class Runtime:
             elif idle:
                 self.status["reason_pl"]="Eksperyment – postój w badanej konfiguracji"
             elif self.continuous_trial.reason=="settling":
-                self.status["reason_pl"]="Eksperyment – 15 min stabilizacji przed pomiarem"
+                # Report only confirmed observation time, never a browser timer.
+                elapsed=min(self.continuous_trial.SETTLE,max(0,int(s.now-self.continuous_trial.since)))
+                required=self.continuous_trial.SETTLE
+                remaining=required-elapsed
+                self.status.update(
+                    reason_pl=f"Eksperyment – stabilizacja {elapsed//60:02d}:{elapsed%60:02d} / {required//60:02d}:{required%60:02d} (pozostało {remaining//60:02d}:{remaining%60:02d})",
+                    stabilization_elapsed_seconds=elapsed,
+                    stabilization_remaining_seconds=remaining,
+                    stabilization_required_seconds=required)
             elif heating_state=="modulating":
                 self.status.update(reason_pl="Eksperyment – stabilna modulacja CO, zasilanie w granicach progu niedoboru",risk="balanced")
             elif heating_state=="water_below_target":
@@ -1335,7 +1343,15 @@ class Runtime:
             return
         if not idle:
             if not running:
-                self.status["reason_pl"]="Zmiana konfiguracji – oczekiwanie na 15 min pracy CO i stabilne śledzenie żądanych Hz"
+                required=self.experiment_guard.SETTLE
+                elapsed=min(required,max(0,int(self.experiment_guard.running_seconds)))
+                remaining=required-elapsed
+                self.status.update(
+                    reason_pl=(f"Zmiana konfiguracji – praca CO {elapsed//60:02d}:{elapsed%60:02d} / {required//60:02d}:{required%60:02d} (pozostało {remaining//60:02d}:{remaining%60:02d})"
+                               if remaining else "Zmiana konfiguracji – 15 min pracy CO osiągnięte; oczekiwanie na stabilne śledzenie żądanych Hz"),
+                    running_stabilization_elapsed_seconds=elapsed,
+                    running_stabilization_remaining_seconds=remaining,
+                    running_stabilization_required_seconds=required)
                 return
             reason=self.experiment_running_blocker(s,room)
             if reason is not None:
