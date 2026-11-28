@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Experimental integrated preview for an existing 1.4.5 Stable installation.
-# Usage: bash install-adaptive-preview.sh <immutable commit SHA> [--apply]
+# Usage: bash install-adaptive-preview.sh <immutable commit SHA> [--apply|--apply-confirmed-idle]
 set -Eeuo pipefail
 umask 077
 REF="${1:-}"
 MODE="${2:---dry-run}"
 [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "Pass a pinned 40-character Git commit." >&2; exit 2; }
-[[ "$MODE" == "--dry-run" || "$MODE" == "--apply" ]] || { echo "Unknown option" >&2; exit 2; }
+[[ "$MODE" == "--dry-run" || "$MODE" == "--apply" || "$MODE" == "--apply-confirmed-idle" ]] || { echo "Unknown option" >&2; exit 2; }
 [[ $# -le 2 ]] || exit 2
-if [[ "$MODE" == "--apply" && $EUID != 0 ]]; then
+if [[ "$MODE" != "--dry-run" && $EUID != 0 ]]; then
   echo "Run as root." >&2
   exit 1
 fi
@@ -26,8 +26,8 @@ for path in "${FILES[@]}"; do
   mkdir -p "$STAGE/$(dirname "$path")"
   curl -fLSs --retry 3 "$BASE/$path" -o "$STAGE/$path"
 done
-if [[ "$MODE" == "--apply" ]]; then
-  python3 "$STAGE/tools/install-adaptive-preview.py" --apply
+if [[ "$MODE" != "--dry-run" ]]; then
+  python3 "$STAGE/tools/install-adaptive-preview.py" "$MODE"
   /opt/haier/env/bin/python "$STAGE/tools/haierpi-backup.py" --setup
 else
   python3 "$STAGE/tools/install-adaptive-preview.py"
