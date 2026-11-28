@@ -5,6 +5,7 @@ import ast
 import hashlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -80,6 +81,91 @@ def systemctl(*args):
     return subprocess.run(["systemctl",*args],check=True,timeout=150,
                           stdout=subprocess.PIPE,text=True).stdout.strip()
 
+class MaintenanceBlocked(RuntimeError):
+    """No service stop is permitted without positive idle evidence."""
+
+def idle_evidence(rows, now, confirmed=False):
+    """Three distinct observations of natural idle, with no gaps or stale last sample."""
+    def number(x):
+        return type(x) in (int,float) and math.isfinite(x)
+    def series_ok(series, fresh=False):
+        if len(series)<3:
+            return False
+        recent=series[-3:]
+        if not all(number(t) for t,_ in recent):
+            return False
+        times=[t for t,_ in recent]
+        if not (0<=now-times[-1]<=35 and times[-1]-times[0]>=55
+                and all(0<b-a<=45 for a,b in zip(times,times[1:]))):
+            return False
+        if fresh:
+            stamps=[]
+            for t,d in recent:
+                stamp=d.get("frame")
+                if not (d.get("idle") is True and d.get("fact")==0 and d.get("fset")==0
+                        and number(stamp) and 0<=t-stamp<=35):
+                    return False
+                stamps.append(stamp)
+            return all(b>a for a,b in zip(stamps,stamps[1:]))
+        for _,d in recent:
+            ci=d.get("compinfo")
+            if not (isinstance(ci,list) and len(ci)>=2 and
+                    all(number(x) and x==0 for x in ci[:2]) and
+                    d.get("error")==0 and d.get("threeway")=="CH" and d.get("tempzone")=="normal"
+                    and all(d.get(k)=="off" for k in ("defrost","dhw_heating","dhw_ondemand",
+                        "ch_cooling","antifreeze","antifreeze_custom","heater",
+                        "service_set_pump","service_set_heater","anti_legionella_active",
+                        "dhw_heater_assist_active"))):
+                return False
+        return True
+    telemetry=[(t,d) for t,kind,d in rows if kind=="maintenance"]
+    snapshots=[(t,d) for t,kind,d in rows if kind=="snapshot"]
+    # A more recent snapshot can veto even a valid maintenance observation.
+    if not series_ok(snapshots):
+        return False
+    if telemetry:
+        return series_ok(telemetry, fresh=True)
+    # Bootstrap older releases: logs alone cannot establish RS485 freshness.
+    return confirmed
+
+def require_natural_idle(confirmed=False):
+    invocation=systemctl("show","-p","InvocationID","--value","haier")
+    if len(invocation)!=32 or any(c not in "0123456789abcdef" for c in invocation):
+        raise MaintenanceBlocked("Cannot identify active service")
+    systemctl("is-active","--quiet","haier")
+    log=subprocess.run(["journalctl","--no-pager","-o","json","--since","-5min",
+                        "_SYSTEMD_INVOCATION_ID="+invocation],
+                       check=True,capture_output=True,text=True,timeout=15).stdout
+    rows=[]
+    for line in log.splitlines():
+        try:
+            item=json.loads(line)
+            msg=item.get("MESSAGE","")
+            if not isinstance(msg,str):
+                continue
+            for prefix,kind in (("Adaptive maintenance: ","maintenance"),("status_snapshot: ","snapshot")):
+                if prefix in msg:
+                    stamp=int(item["__MONOTONIC_TIMESTAMP"])/1e6
+                    try:
+                        data=json.loads(msg.split(prefix,1)[1])
+                    except ValueError:
+                        data={}
+                    if not isinstance(data,dict):
+                        data={}
+                    # The runtime timestamp verifies this is evidence from the current boot.
+                    if kind=="maintenance" and (type(data.get("time")) not in (int,float) or
+                            not 0<=stamp-data["time"]<=5):
+                        data={}
+                    rows.append((stamp,kind,data))
+                    break
+        except (ValueError,TypeError,KeyError):
+            continue
+    rows.sort(key=lambda x:x[0])
+    if not idle_evidence(rows,time.monotonic(),confirmed):
+        raise MaintenanceBlocked("Update deferred: compressor running, priority active, or idle telemetry not verified. Nothing restarted. First upgrade requires --apply-confirmed-idle after checking fresh Fact/Fset=0 in the live panel.")
+    if systemctl("show","-p","InvocationID","--value","haier")!=invocation:
+        raise MaintenanceBlocked("Service changed during maintenance check")
+
 def recent_health():
     invocation=systemctl("show","-p","InvocationID","--value","haier")
     if len(invocation)!=32 or not all(c in "0123456789abcdef" for c in invocation):
@@ -108,10 +194,12 @@ def recent_health():
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root",type=Path,default=Path("/opt/haier"))
-    p.add_argument("--apply",action="store_true")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--apply",action="store_true")
+    mode.add_argument("--apply-confirmed-idle",action="store_true")
     a=p.parse_args()
     interpreter=a.root/"env/bin/python"
-    if not a.apply:
+    if not (a.apply or a.apply_confirmed_idle):
         pending=plan(a.root)
         for path,_,data in pending:
             digest=validate_bytes(data,path,interpreter if interpreter.is_file() else None)
@@ -135,12 +223,14 @@ def main():
         for path,_,_ in pending:
             if os.statvfs(path).f_flag&os.ST_RDONLY:
                 raise RuntimeError("Read-only storage; no remount: "+str(path))
+        require_natural_idle(a.apply_confirmed_idle)
         backup=Path(tempfile.mkdtemp(prefix=".before-adaptive-",dir=a.root))
         for path,_,_ in pending:
             dest=backup/path.relative_to(a.root)
             dest.parent.mkdir(parents=True,exist_ok=True)
             shutil.copy2(path,dest)
         print("Rollback backup:",backup,flush=True)
+        require_natural_idle(a.apply_confirmed_idle)
         written=[]
         stopped=False
         try:
@@ -184,4 +274,8 @@ def main():
         print("Backup:",backup)
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except MaintenanceBlocked as err:
+        print(str(err),flush=True)
+        raise SystemExit(75)
