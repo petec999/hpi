@@ -1596,7 +1596,30 @@ class Runtime:
             except SelectionBlocked:
                 pass
             finally:
+                try:
+                    self.maintenance_observation()
+                except Exception:
+                    # Missing evidence must block maintenance, never control CO.
+                    pass
                 self.lock.release()
+
+    def maintenance_observation(self):
+        """Read-only maintenance evidence from actual fresh RS485 frames."""
+        now=time.monotonic()
+        result={"time":now,"frame":None,"idle":False}
+        try:
+            with self.frames_lock:
+                frames=dict(self.frames)
+            if set(frames)!=set(self.SIZES) or any(not 0<=now-t<=35 for t,_ in frames.values()):
+                raise ValueError("maintenance telemetry stale")
+            s,zone,curve,_=self.snapshot(frames)
+            result.update(frame=frames["R241"][0],fact=s.hz,fset=s.requested_hz,
+                idle=(s.hz==0 and s.requested_hz==0 and not
+                    (s.defrost or s.dhw or s.override or s.error or self.pending or
+                     self.g.get("newframe") or self.resume_requested) and zone=="normal"))
+        except Exception:
+            pass
+        self.g["logging"].info("Adaptive maintenance: %s",json.dumps(result,separators=(",",":")))
 
     def checkpoint_partial_window(self,now):
         if not self.experiment_saved or self.experiment_since is None or self.experiment_path is None:
