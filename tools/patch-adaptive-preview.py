@@ -832,6 +832,37 @@ def heater_status_api(source):
         source=once(source,line,"_WV_HTML = "+repr(html))
     return source
 
+def decision_diagnostics_api(source):
+    old='    configure_binary_sensor("Heater", st(\'heater\'), "HaierPi_Heater")'
+    if '"HaierPi_AdaptiveDecisionReason"' not in source:
+        source=once(source,old,old.replace('"Heater"','"Żądanie grzałki (A4A)"')+'''
+    _pub("sensor","HaierPi_AdaptiveDecisionReason",{
+        "name":"Adaptive – powód decyzji","uniq_id":"HaierPi_AdaptiveDecisionReason",
+        "stat_t":mqtt_topic+"/diagnostics/adaptive/reason","exp_aft":120})
+''')
+    source=source.replace('"Heater observed starts"','"Żądanie grzałki (A4A) – liczba załączeń"')
+    source=source.replace('"Heater observed run time"','"Żądanie grzałki (A4A) – czas aktywności"')
+    for name in ("_WV_HTML","_WV_ADAPTIVE_REPORT_HTML"):
+        line=next(l for l in source.splitlines() if l.startswith(name+" = "))
+        html=ast.literal_eval(line.split("=",1)[1].strip())
+        if name=="_WV_HTML":
+            html=html.replace("Heater CO — odczyt A4A","Żądanie grzałki (A4A)")
+            html=html.replace('"Tylko odczyt; liczniki w raporcie."',
+                'ht&&ht.connection==="disconnected"?"Grzałka fizycznie odłączona (deklaracja). Pobór grzałki: 0 kW.":"Fizyczne podłączenie: "+(ht&&ht.connection==="connected"?"podłączona":"nieokreślone")+". Pobór grzałki niezmierzony."')
+        elif 'id="capacity-responses"' not in html:
+            html=html.replace("Heater — odczyt A4A","Żądanie grzałki (A4A)").replace("Sygnał grzałki A4A","Żądanie grzałki (A4A)")
+            html=once(html,'<p id="heater-kpis"></p>','<p id="heater-kpis"></p><p id="heater-connection"></p>')
+            html=once(html,'<article><h2>Żądanie grzałki (A4A)</h2>', '''<article><h2>Reakcja po zwiększeniu mocy w Auto</h2>
+<p>Pomiary sprzed polecenia oraz 5 i 15 min od potwierdzenia zmiany. Moc elektryczna pochodzi ze skonfigurowanego miernika. Kreska oznacza brak odczytu.</p>
+<div class="scroll"><table id="capacity-responses"></table></div></article><article><h2>Żądanie grzałki (A4A)</h2>''')
+            html=once(html,'const hc=d.heater_counter;', '''const flagNames={defrost:"odszranianie",another_command:"kolejne polecenie",setting_changed:"zmiana poziomu",owner_changed:"zmiana sterowania",target_changed:"zmiana nastawy",compressor_stop:"postój / wygaszanie",outside_normal_heating:"przerwa w zwykłej pracy CO",telemetry_gap:"luka w danych",missing_checkpoint:"brak pomiaru w oknie"};
+const responseValue=(v,k)=>typeof v==="number"?v.toFixed(k):"—";
+table("capacity-responses",["Czas pomiaru","Zmiana","Próbka","Fact / Fset (Hz)","Moc (kW)","Two − cel (K)","Zakłócenia od zmiany"],(d.capacity_responses||[]).slice(-60).reverse().map(x=>[dt(x.at),x.before+" → "+x.after,x.stage==="before"?"przed":x.stage,responseValue(x.fact_hz,0)+" / "+responseValue(x.fset_hz,0),responseValue(x.power_kw,3),responseValue(x.two_minus_target_k,1),(x.flags||[]).map(f=>flagNames[f]||f).join(", ")||"—"]));
+const hc=d.heater_counter;
+el("heater-connection").textContent=hc&&hc.connection==="disconnected"?"Grzałka fizycznie odłączona (deklaracja). Pobór grzałki: 0 kW.":"Fizyczne podłączenie: "+(hc&&hc.connection==="connected"?"podłączona":"nieokreślone")+". Pobór grzałki niezmierzony.";''')
+        source=once(source,line,name+" = "+repr(html))
+    return source
+
 def experiment_api(source):
     old='choices=("legacy","manual","shadow","auto") if key=="adaptive_control"'
     new='choices=("legacy","manual","shadow","auto","experiment") if key=="adaptive_control"'
@@ -843,7 +874,7 @@ def experiment_api(source):
     latest_resume='if current==value and not (key=="adaptive_control" and value=="manual" and (_am.view()["auto_resume_pending"] or _am.view()["experiment_resume_pending"])):'
     if latest_resume not in source:
         source=once(source,new if new in source else old,latest_resume)
-    return guard_api(heater_status_api(source))
+    return decision_diagnostics_api(guard_api(heater_status_api(source)))
 
 def learning_block():
     policy=(ROOT/"adaptive/regulator.py").read_text(encoding="utf-8")

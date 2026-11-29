@@ -227,10 +227,12 @@ class Regulator:
                       abs(median(x[3]-x[4] for x in rows))<=2)
         # Historical shortages only inhibit optional efficiency probes.
         # Never inhibit urgent recovery, native STOP protection or surplus reduction.
+        probe_blocked=False
         if stable_probe and capacity_model is not None:
             lower=adjacent(level,"down")
             if lower!=level and capacity_model.avoid_probe(s,outdoor,LEVELS[lower]):
                 stable_probe=False
+                probe_blocked=True
         if self.trial and now-self.trial[2]>c.trial_window:
             self.trial=None
         direction=None
@@ -246,12 +248,25 @@ class Regulator:
             risk="cycling_risk" if stop_risk else "surplus" if excess else "efficiency_probe"
         # A reduction while the inverter is already ramping down can overshoot
         # in the opposite direction; let its own regulation settle first.
-        if direction=="down" and trend(rows,3)<-2 and trend(rows,4)<-2:
+        ramping_down=direction=="down" and trend(rows,3)<-2 and trend(rows,4)<-2
+        if ramping_down:
             direction=None
         if direction is None:
             self.candidate=self.candidate_since=None
             self.last_offer=None
-            return decision(level,"hold: settling, balanced or recovering",risk)
+            if ramping_down:
+                reason="hold: inverter ramping down"
+            elif not settled and (shortfall or excess or stop_risk or stable_probe):
+                reason="hold: stabilizing after start or change"
+            elif probe_blocked:
+                reason="hold: learned lower capacity shortfall"
+            elif es>c.deficit_band and ts < -c.trend_band:
+                reason="hold: supply recovering"
+            elif es<=c.deficit_band:
+                reason="hold: supply sufficient"
+            else:
+                reason="hold: shortfall criteria not met"
+            return decision(level,reason,risk)
         proposed=adjacent(level,direction)
         if direction=="up" and self.trial and self.trial[1]==level:
             proposed=self.trial[0]  # undo one observed reduction

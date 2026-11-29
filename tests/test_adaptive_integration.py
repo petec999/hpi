@@ -522,6 +522,37 @@ class RuntimeTest(unittest.TestCase):
             self.r.tick()
         self.assertEqual(self.r.status["proposed"],"eco+FLimit")
         self.assertFalse(self.writes)
+    def test_auto_increase_reported_only_after_actual_readback(self):
+        self.r.choose("auto","legacy")
+        old_relay=FakeGPIO.values[1]
+        self.addCleanup(FakeGPIO.values.__setitem__,1,old_relay)
+        def relay(state):
+            self.writes.append(("relay",state))
+            FakeGPIO.values[1]=state
+            return None,"success"
+        self.g["flimitchange"]=relay
+        with patch.object(Decoder,"GetTwiTwo",return_value=[28,29]),patch.object(Decoder,"GetMode",return_value="eco"):
+            for t in range(1000,1600,30):
+                self.now.return_value=t
+                self.refresh()
+                self.r.tick()
+                if self.r.pending:
+                    break
+            self.assertEqual(self.writes,[("relay","0")])
+            self.assertFalse(self.r.report_view()["capacity_responses"])
+            for now in range(t+30,t+961,30):
+                self.now.return_value=now
+                self.refresh()
+                # Once acknowledged, return to ordinary modulation.
+                with patch.object(Decoder,"GetTwiTwo",return_value=[30,32]):
+                    self.r.tick()
+            rows=self.r.report_view()["capacity_responses"]
+            self.assertEqual([x["stage"] for x in rows],["before","+5min","+15min"])
+            self.assertEqual(rows[0]["two_c"],29)
+            self.assertEqual(rows[1]["two_c"],32)
+            self.assertEqual(rows[-1]["flags"],[])
+            self.assertEqual(self.writes,[("relay","0")])
+
     def test_auto_proposal_readback_pending_and_disarm(self):
         self.r.choose("auto","legacy")
         for t in range(1000,1901,30):

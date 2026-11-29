@@ -654,6 +654,13 @@ class EnergyMonitor:
             return dict(energy, measurement_source=self.measurement_source(self.cfg),
                         flow_estimated=self.cfg["flow_source"]=="manual", electricity_estimated=not bool(self.cfg["energy"]))
 
+    def recent_power_kw(self,now):
+        # Inputs were already checked for source age, units and range by read_values.
+        with self.lock:
+            if self.cfg["enabled"] and self.current_at is not None and 0<=now-self.current_at<=60:
+                return self.current.get("power")
+            return None
+
     def meter_average_power(self,now):
         # Average over contiguous, measured counter increments only.
         # Do not bridge gaps, resets or stale readings.
