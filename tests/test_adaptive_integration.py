@@ -50,6 +50,30 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(self.writes)
         self.r.legacy("preset","eco","normal")
         self.assertEqual(self.writes,[("preset","eco")])
+
+    def test_heater_request_observer_ignores_defrost_and_preserves_auto_writes(self):
+        self.r.choose("auto","legacy")
+        # Reference setting Turbo + FLimit has no higher preset. With these
+        # water readings Auto may remove FLimit; use an acknowledged readback.
+        self.g["flimitchange"] = lambda value: (self.writes.append(("relay",value)), "success")
+        def read_gpio(pin):
+            return self.writes[-1][1] if pin==1 and self.writes else "1"
+        with patch.object(FakeGPIO,"input",side_effect=read_gpio), \
+                patch.object(Decoder,"GetTwiTwo",return_value=[29,30]), \
+                patch.object(Decoder,"GetDefrost") as defrost:
+            for elapsed in range(0, 2701, 30):
+                self.now.return_value=1000+elapsed
+                self.refresh()
+                frame=[0]*self.r.SIZES["R141"]
+                frame[3]=0x0100 if elapsed>=30 else 0
+                self.r.note("R141",frame)
+                defrost.return_value="DEFROST" if 600<=elapsed<=870 else "OFF"
+                self.r.tick()
+                observations=[e for e in self.r.report.events if e["kind"].startswith("heater_")]
+                if elapsed<2700:
+                    self.assertEqual(observations,[])
+            self.assertEqual([e["kind"] for e in observations],["heater_co_shortfall"])
+            self.assertEqual(self.writes,[("relay","0")])
     def test_actual_readback_and_stale_frames(self):
         s,zone,curve,_=self.r.snapshot()
         self.assertEqual((s.target,s.hz,s.mode,s.relay),(32,45,"turbo",True))
@@ -697,6 +721,7 @@ class SourceIntegration(unittest.TestCase):
             self.assertIn('id="compare"',report_html)
             self.assertIn('/v2/api/adaptive-report.csv?kind=learning',report_html)
             self.assertIn('id="events"',report_html)
+            self.assertEqual(report_html.count('id="heater-auto-watch"'),1)
             self.assertIn('id="operation-24h"',report_html)
             self.assertIn('id="am-observer-diagnostics"',html)
             self.assertIn('activation_blocker',html)
@@ -707,6 +732,11 @@ class SourceIntegration(unittest.TestCase):
             self.assertIn('podczas stabilnego CO',html)
             self.assertIn('settling:"15 min stabilizacji"',html)
             self.assertIn('id="am-return-temp"',html)
+            self.assertIn('Temperatura wody na powrocie (Twi)',html)
+            self.assertIn('v.risk_pl||',html)
+            self.assertIn('v.fault_pl||v.reason_pl',html)
+            self.assertIn('cap.state_pl||',html)
+            self.assertIn('adaptiveEventNames[x.kind]',report_html)
             self.assertIn('id="am-stop-margin"',html)
             self.assertIn('paused:"Oczekiwanie"',html)
             self.assertEqual(html.count('id="am-curve-editor"'),1)
