@@ -716,5 +716,54 @@ class MaintenanceGuardTests(unittest.TestCase):
         self.assertTrue(self.guard(rows,102,confirmed=True))
         self.assertFalse(self.guard(rows,150,confirmed=True))
 
+class DeferredInstallTests(unittest.TestCase):
+    def setUp(self):
+        import runpy
+        from unittest.mock import Mock, patch
+        self.install=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/install-adaptive-preview.py"))
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root=Path(folder.name)
+        self.main=self.root/"main.py"
+        self.main.write_text("Adaptive maintenance: ")
+        self.plan=Mock(return_value=[(self.main,b"old",b"new")])
+        self.apply=Mock()
+        self.check=Mock()
+        self.sleep=Mock()
+        ns=self.install["apply_when_idle"].__globals__
+        replacements=dict(plan=self.plan,apply=self.apply,require_natural_idle=self.check,time=SimpleNamespace(sleep=self.sleep))
+        patches=patch.dict(ns,replacements)
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def test_wait_for_evidence_and_recheck_if_idle_ends_during_staging(self):
+        blocked=self.install["MaintenanceBlocked"]
+        self.check.side_effect=[blocked("running"),None,None]
+        self.apply.side_effect=[blocked("no longer idle"),None]
+        self.install["apply_when_idle"](self.root)
+        self.assertEqual(self.check.call_count,3)
+        self.assertEqual(self.apply.call_count,2)
+        for call in self.apply.call_args_list:
+            self.assertIs(call.kwargs["confirmed"],False)
+            self.assertIn(self.main,call.kwargs["expected"])
+        self.assertEqual(self.sleep.call_count,2)
+
+    def test_no_action_for_already_installed_and_no_unattended_bootstrap(self):
+        self.plan.return_value=[]
+        self.install["apply_when_idle"](self.root)
+        self.check.assert_not_called()
+        self.plan.return_value=[(self.main,b"old",b"new")]
+        self.main.write_text("old app")
+        with self.assertRaisesRegex(RuntimeError,"lacks automatic idle telemetry"):
+            self.install["apply_when_idle"](self.root)
+        self.apply.assert_not_called()
+
+    def test_a_real_install_failure_is_not_retried(self):
+        self.apply.side_effect=RuntimeError("file changed")
+        with self.assertRaisesRegex(RuntimeError,"file changed"):
+            self.install["apply_when_idle"](self.root)
+        self.apply.assert_called_once()
+        self.sleep.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

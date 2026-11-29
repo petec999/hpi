@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Experimental integrated preview for an existing 1.4.5 Stable installation.
-# Usage: bash install-adaptive-preview.sh <immutable commit SHA> [--apply|--apply-confirmed-idle]
+# Usage: bash install-adaptive-preview.sh <immutable commit SHA> [--apply|--apply-when-idle|--apply-confirmed-idle]
 set -Eeuo pipefail
 umask 077
 REF="${1:-}"
 MODE="${2:---dry-run}"
 [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "Pass a pinned 40-character Git commit." >&2; exit 2; }
-[[ "$MODE" == "--dry-run" || "$MODE" == "--apply" || "$MODE" == "--apply-confirmed-idle" ]] || { echo "Unknown option" >&2; exit 2; }
+[[ "$MODE" == "--dry-run" || "$MODE" == "--apply" || "$MODE" == "--apply-when-idle" || "$MODE" == "--apply-confirmed-idle" ]] || { echo "Unknown option" >&2; exit 2; }
 [[ $# -le 2 ]] || exit 2
 if [[ "$MODE" != "--dry-run" && $EUID != 0 ]]; then
   echo "Run as root." >&2

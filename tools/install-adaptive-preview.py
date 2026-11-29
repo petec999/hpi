@@ -197,9 +197,10 @@ def main():
     mode=p.add_mutually_exclusive_group()
     mode.add_argument("--apply",action="store_true")
     mode.add_argument("--apply-confirmed-idle",action="store_true")
+    mode.add_argument("--apply-when-idle",action="store_true")
     a=p.parse_args()
     interpreter=a.root/"env/bin/python"
-    if not (a.apply or a.apply_confirmed_idle):
+    if not (a.apply or a.apply_confirmed_idle or a.apply_when_idle):
         pending=plan(a.root)
         for path,_,data in pending:
             digest=validate_bytes(data,path,interpreter if interpreter.is_file() else None)
@@ -209,12 +210,40 @@ def main():
         return
     if os.geteuid()!=0 or a.root.resolve()!=Path("/opt/haier"):
         raise ValueError("Live installation requires root and /opt/haier")
+    if a.apply_when_idle:
+        apply_when_idle(a.root)
+    else:
+        apply(a.root,confirmed=a.apply_confirmed_idle)
+
+def apply_when_idle(root):
+    pending=plan(root)
+    if not pending:
+        print("Preview already installed; no restart.")
+        return
+    if "Adaptive maintenance: " not in (root/"main.py").read_text(encoding="utf-8"):
+        raise RuntimeError("This installation lacks automatic idle telemetry. Check fresh Fact/Fset in the panel before an attended upgrade.")
+    expected={path:hashlib.sha256(raw).digest() for path,raw,_ in pending}
+    del pending  # Release staged application bytes during a long compressor run.
+    print("Waiting for verified natural idle. The haier service keeps running.",flush=True)
+    while True:
+        try:
+            require_natural_idle()
+            apply(root,confirmed=False,expected=expected)
+            return
+        except MaintenanceBlocked:
+            # All maintenance deferrals occur before the service is stopped.
+            time.sleep(30)
+
+def apply(root,confirmed=False,expected=None):
+    interpreter=root/"env/bin/python"
     with open("/run/lock/haierpi-1454.lock","w") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        pending=plan(a.root)
+        pending=plan(root)
         if not pending:
             print("Preview already installed; no restart.")
             return
+        if expected is not None and expected != {path:hashlib.sha256(raw).digest() for path,raw,_ in pending}:
+            raise RuntimeError("Installed files changed while waiting. Run the installer again to review the new plan.")
         systemctl("is-active","--quiet","haier")
         if not interpreter.is_file():
             raise RuntimeError("Service interpreter not found: "+str(interpreter))
@@ -223,14 +252,18 @@ def main():
         for path,_,_ in pending:
             if os.statvfs(path).f_flag&os.ST_RDONLY:
                 raise RuntimeError("Read-only storage; no remount: "+str(path))
-        require_natural_idle(a.apply_confirmed_idle)
-        backup=Path(tempfile.mkdtemp(prefix=".before-adaptive-",dir=a.root))
+        require_natural_idle(confirmed)
+        backup=Path(tempfile.mkdtemp(prefix=".before-adaptive-",dir=root))
         for path,_,_ in pending:
-            dest=backup/path.relative_to(a.root)
+            dest=backup/path.relative_to(root)
             dest.parent.mkdir(parents=True,exist_ok=True)
             shutil.copy2(path,dest)
+        try:
+            require_natural_idle(confirmed)
+        except MaintenanceBlocked:
+            shutil.rmtree(backup)
+            raise
         print("Rollback backup:",backup,flush=True)
-        require_natural_idle(a.apply_confirmed_idle)
         written=[]
         stopped=False
         try:
