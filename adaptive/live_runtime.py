@@ -12,6 +12,81 @@ from adaptive.regulator import Regulator, Sample, LEVELS, Learning, STOP_HYSTERE
 class SelectionBlocked(ValueError):
     """Safe, fixed activation reason exposed to authenticated UI."""
 
+class CapacityResponse:
+    """Follow an acknowledged Auto increase through two observation deadlines."""
+    def __init__(self):
+        self.pending=None
+        self.active=[]
+
+    @staticmethod
+    def readings(sample,power):
+        if sample is None:
+            return {}
+        return {"fact_hz":sample.hz,"fset_hz":sample.requested_hz,"two_c":sample.supply_temp,
+                "target_c":sample.target,"two_minus_target_k":round(sample.supply_temp-sample.target,2),
+                "power_kw":power}
+
+    def issue(self,issued,before,requested,power,increase):
+        for row in self.active:
+            row["flags"].add("another_command")
+        self.pending=(issued,before,requested,power) if increase else None
+
+    @staticmethod
+    def emit(report,row,stage,now,values):
+        data=dict(values,id=row["id"],stage=stage,elapsed_s=round(now-row["start"],1),
+                  flags=sorted(row["flags"]),before=row["before"],after=row["after"])
+        report.event("capacity_response","auto",json.dumps(data,separators=(",",":"),allow_nan=False),
+                     wall=row["wall"]+now-row["start"])
+
+    def confirm(self,report,issued,now,sample):
+        proposal,self.pending=self.pending,None
+        if proposal is None or proposal[0]!=issued:
+            return
+        _,before,requested,power=proposal
+        if requested!=(sample.mode,sample.relay):
+            return
+        label=lambda s:s.mode+(" + FLimit" if s.relay else " / OFF")
+        row={"id":str(time.time_ns()),"start":now,"wall":time.time(),"last":now,"next":300,
+             "target":before.target,"setting":requested,"flags":set(),
+             "before":label(before),"after":label(sample)}
+        self.emit(report,row,"before",issued,self.readings(before,power))
+        self.active.append(row)
+
+    def observe(self,report,now,sample,power,owner,frame_at):
+        for row in self.active[:]:
+            flags=row["flags"]
+            if owner!="auto":
+                flags.add("owner_changed")
+            if sample is None or now-row["last"]>65:
+                flags.add("telemetry_gap")
+            row["last"]=now
+            if sample is not None:
+                if sample.defrost:
+                    flags.add("defrost")
+                if not sample.defrost and min(sample.hz,sample.requested_hz)==0:
+                    flags.add("compressor_stop")
+                if sample.dhw or sample.error or sample.override or not sample.heating:
+                    flags.add("outside_normal_heating")
+                if abs(sample.target-row["target"])>.25:
+                    flags.add("target_changed")
+                if (sample.mode,sample.relay)!=row["setting"]:
+                    flags.add("setting_changed")
+            while now>=row["start"]+row["next"]:
+                due=row["start"]+row["next"]
+                ready=sample is not None and frame_at is not None and frame_at>=due
+                if not ready and now-due<60:
+                    break
+                valid=ready and now-due<=60
+                if not valid:
+                    flags.add("missing_checkpoint")
+                self.emit(report,row,"+5min" if row["next"]==300 else "+15min",
+                          now,self.readings(sample,power) if valid else {})
+                if row["next"]==900:
+                    self.active.remove(row)
+                    break
+                row["next"]=900
+
+
 class Runtime:
     MAX_AGE=60
     PERIOD=30
@@ -34,6 +109,8 @@ class Runtime:
         self.load_owner()
         self.reg=Regulator()
         self.learning=Learning(learning_path,g.get("logging"))
+        self.capacity_response=CapacityResponse()
+        self.reason_published={}
         self.capacity_learning=CapacityLearning(Path(learning_path).with_name(".adaptive-capacity-v1.json") if learning_path else None)
         self.learning_before=None
         observer_path=Path(learning_path).with_name(".adaptive-hysteresis-v1.json") if learning_path else None
@@ -710,6 +787,27 @@ class Runtime:
     @staticmethod
     def display_reason(s,reason):
         # Presentation only: never change the decision, thresholds or timing.
+        labels={
+            "hold: inverter ramping down":"Falownik już obniża częstotliwość zadaną i rzeczywistą",
+            "hold: stabilizing after start or change":"Trwa stabilizacja po starcie lub zmianie poziomu",
+            "hold: learned lower capacity shortfall":"Pominięto próbę redukcji – niższy poziom wcześniej nie pokrywał zapotrzebowania",
+            "hold: supply recovering":"Temperatura zasilania zbliża się do nastawy",
+            "hold: supply sufficient":"Temperatura zasilania wystarcza przy tej nastawie",
+            "hold: shortfall criteria not met":"Zasilanie poniżej nastawy – kryteria zwiększenia mocy jeszcze niespełnione",
+            "hold: previous reduction failed":"Trwa blokada ponownej redukcji po nieudanej próbie",
+            "confirming shortfall":"Potwierdzanie utrzymującego się niedoboru",
+            "confirming cycling_risk":"Potwierdzanie ryzyka zatrzymania sprężarki",
+            "confirming surplus":"Potwierdzanie nadwyżki ciepła",
+            "confirming efficiency_probe":"Potwierdzanie warunków do próby niższego poziomu",
+            "reduce before overshoot":"Zmniejszenie dostępnej mocy przed przekroczeniem progu",
+            "probe lower capacity":"Próba niższego poziomu mocy",
+            "capacity boundary or restriction":"Osiągnięto granicę dostępnych poziomów mocy",
+            "minimum available envelope; native modulation or stop":"Najniższy poziom – dalszą modulacją steruje pompa",
+            "increase available capacity":"Potwierdzony niedobór – zwiększenie dostępnej mocy",
+            "restore previous capacity; reduction failed":"Powrót do poprzedniej mocy po nieskutecznej redukcji",
+        }
+        if reason in labels:
+            return labels[reason]
         if reason=="collecting samples":
             return "Zbieranie pomiarów – oczekiwanie na stabilny odczyt"
         if reason!="paused: operating state or data invalid":
@@ -864,7 +962,16 @@ class Runtime:
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
             data["defrost_trace"]=self.defrost_trace.summary()
-            data["heater_counter"]=self.heater_counter.summary(time.monotonic())
+            data["heater_counter"]=self.heater_view()
+            data["capacity_responses"]=[]
+            for event in data["events"]:
+                if event["kind"]=="capacity_response":
+                    try:
+                        record=json.loads(event["detail"])
+                        if isinstance(record,dict):
+                            data["capacity_responses"].append(dict(record,at=event["at"]))
+                    except ValueError:
+                        pass
             return data
 
     def register_view(self):
@@ -884,9 +991,44 @@ class Runtime:
         data=self.heater_counter.summary(time.monotonic())
         # Do not silently write OFF or delete a prior ownership marker.
         # It is evidence of a possible historical manual request, not proof.
+        connection="unknown"
+        if self.heater_marker is not None:
+            try:
+                path=self.heater_marker.with_name(".adaptive-heater-connection")
+                if path.is_file() and not path.is_symlink() and path.stat().st_size<=32:
+                    value=path.read_text(encoding="ascii").strip()
+                    if value in ("connected","disconnected"):
+                        connection=value
+            except (OSError,ValueError):
+                pass
+        data["connection"]=connection
+        data["power_kw"]=0 if connection=="disconnected" else None
         data["previous_request_marker"]=bool(self.heater_marker and
             (self.heater_marker.exists() or self.heater_marker.is_symlink()))
         return data
+
+    def publish_reason(self,now):
+        base=self.g.get("mqtt_topic")
+        if not base:
+            return
+        reason=self.status.get("reason_pl") or self.status.get("reason")
+        if not reason:
+            return
+        clients=list(self.g.get("services",[]))
+        self.reason_published={c:v for c,v in self.reason_published.items() if c in clients}
+        for client in clients:
+            try:
+                if not client.is_connected():
+                    self.reason_published.pop(client,None)
+                    continue
+                prev=self.reason_published.get(client)
+                if prev and prev[0]==reason and now-prev[1]<60:
+                    continue
+                result=client.publish(base.rstrip("/")+"/diagnostics/adaptive/reason",reason[:255],qos=1,retain=False)
+                if result.rc==0:
+                    self.reason_published[client]=(reason,now)
+            except Exception:
+                pass
 
     def observe_heater(self,now):
         # Count only fresh, distinct R141 samples; no additional RS485 traffic.
@@ -1421,6 +1563,8 @@ class Runtime:
             return
         if not self.lock.acquire(blocking=False):
             return
+        sample_for_response=None
+        response_frame_at=None
         try:
             self.last_tick=now
             try:
@@ -1488,6 +1632,8 @@ class Runtime:
                 with self.frames_lock:
                     frames=dict(self.frames)
                 s,zone,curve,stamp=self.snapshot(frames)
+                sample_for_response=s
+                response_frame_at=min(frames[k][0] for k in ("R101","R141","R241"))
             except Exception as e:
                 self.idle_frame=None
                 self.learning.cancel()
@@ -1518,6 +1664,11 @@ class Runtime:
                         detail+=f", actual/requested {s.hz:g}/{s.requested_hz:g} Hz"
                         self.g["logging"].info("Adaptive experiment confirmed: %s",detail)
                     self.report_event("confirmed",detail)
+                    if self.control=="auto":
+                        try:
+                            self.capacity_response.confirm(self.report,issued,now,s)
+                        except Exception:
+                            self.g["logging"].exception("Adaptive response confirmation unavailable")
                     before=self.learning_before
                     self.learning_before=None
                     if before is not None and self.control=="auto":
@@ -1545,7 +1696,14 @@ class Runtime:
                 self.learning.cancel()
                 self.learning_before=None
                 self.reg.reset()
-                self.status={"reason":"priority zone, protection, DHW or setpoint mismatch","risk":"paused"}
+                if s.error or s.dhw or s.override or s.defrost:
+                    detail=self.display_reason(s,"paused: operating state or data invalid")
+                elif zone!="normal":
+                    detail="Sterowanie przejęła strefa temperatury zewnętrznej: "+zone
+                else:
+                    detail="Oczekiwanie na zgodność nastawy pompy z krzywą grzewczą"
+                self.status={"reason":"priority zone, protection, DHW or setpoint mismatch",
+                             "reason_pl":detail,"risk":"paused"}
                 return
             if self.prepare_idle(s,zone,curve):
                 return
@@ -1581,6 +1739,11 @@ class Runtime:
                 issued=time.monotonic()
                 self.learning.cancel()
                 self.learning_before=(s,outdoor)
+                try:
+                    increase=d.reason in ("increase available capacity","restore previous capacity; reduction failed")
+                    self.capacity_response.issue(issued,current,(mode,relay),self.energy.recent_power_kw(issued),increase)
+                except Exception:
+                    self.g["logging"].exception("Adaptive response baseline unavailable")
                 self.pending=(mode,relay,issued+90,issued)
                 self.report_event("issued",str(self.status["actual"])+" → "+str(self.status["proposed"])+" | "+d.reason+" | Two "+str(s.supply_temp)+" / target "+str(s.target))
                 if mode!=s.mode:
@@ -1608,6 +1771,12 @@ class Runtime:
                 except Exception:
                     # Missing evidence must block maintenance, never control CO.
                     pass
+                try:
+                    self.capacity_response.observe(self.report,now,sample_for_response,
+                        self.energy.recent_power_kw(now),self.control,response_frame_at)
+                    self.publish_reason(now)
+                except Exception:
+                    self.g["logging"].exception("Adaptive diagnostic sample unavailable")
                 self.lock.release()
 
     def maintenance_observation(self):
