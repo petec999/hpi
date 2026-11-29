@@ -619,6 +619,24 @@ const run=el("run-kpis");''')
 table("experiment-continuous-report",["Tryb","Próba","Min","Pogoda °C","Nastawa °C","Dom °C","Starty","Krótkie","Defrosty","Defrost min","Prąd kWh","Defrost kWh","Ciepło netto kWh","Pokrycie %","COP netto"],winterWindowRows.map(({x,c,label})=>{const e=c.energy;return [x.mode+(x.flimit?" + FLimit":" / OFF"),label,ecNum(c.seconds,1/60),ecNum(c.outdoor_min)+" – "+ecNum(c.outdoor_max),ecNum(c.target_min)+" – "+ecNum(c.target_max),ecNum(c.room_min)+" – "+ecNum(c.room_max),ecNum(c.starts),ecNum(c.short_cycles),ecNum(c.defrosts),ecNum(c.defrost_seconds,1/60),ecNum(e&&e.kwh),ecNum(e&&e.defrost_kwh),ecNum(e&&e.net_heat_kwh),ecNum(e&&e.time_fraction,100),ecNum(e&&e.cop_net)]}));''')
         line=next(l for l in source.splitlines() if l.startswith("_WV_ADAPTIVE_REPORT_HTML = "))
         source=once(source,line,"_WV_ADAPTIVE_REPORT_HTML = "+repr(html))
+    if "function copSourceLabel(" not in html:
+        old=next(line for line in html.splitlines() if line.startswith("const winterWindowRows="))
+        html=once(html,old,'''function copSourceLabel(e){
+ if(!e)return "—";
+ const s=e.measurement_source;
+ if(!s)return "Źródło niepotwierdzone";
+ const flow=s.flow_source==="manual"?s.manual_flow+" m³/h (ręcznie)":(s.flow||"brak");
+ return s.source.toUpperCase()+" "+(s.energy||s.power)+" · "+(s.flow_source==="ha"||s.flow_source==="mqtt"?s.flow_source.toUpperCase()+" ":"")+flow;
+}
+const winterWindowRows=ec?ec.rows.flatMap(x=>{
+ const rows=(x.windows||[]).map((c,i)=>({x,c,label:"Okno "+(i+1)}));
+ if(x.continuous)rows.push({x,c:x.continuous,label:"Suma"});
+ return rows;
+}):[];''')
+        html=once(html,'"COP netto"],winterWindowRows','"COP netto","Licznik / przepływ"],winterWindowRows')
+        html=once(html,'ecNum(e&&e.cop_net)]}));','ecNum(e&&e.cop_net),copSourceLabel(e)]}));')
+        line=next(l for l in source.splitlines() if l.startswith("_WV_ADAPTIVE_REPORT_HTML = "))
+        source=once(source,line,"_WV_ADAPTIVE_REPORT_HTML = "+repr(html))
     if 'id="passive-diagnostics"' not in html:
         html=once(html,'<article><h2>Uczenie</h2>','<article><h2>Diagnostyka i obserwacja budynku</h2><p id="passive-diagnostics"></p><p id="building-trend"></p><small>Trend temperatury pomieszczenia z maksymalnie 120 świeżych przedziałów w RAM. Nie jest modelem strat ciepła ani podstawą automatycznego sterowania.</small></article><article><h2>Uczenie</h2>')
         html=once(html,'const run=el("run-kpis");', '''const pd=d.diagnostics,bt=pd&&pd.building;

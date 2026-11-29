@@ -81,7 +81,11 @@ class SensorInputTests(unittest.TestCase):
         self.response.__enter__.return_value=self.response
         self.requests=MagicMock()
         self.requests.get.return_value=self.response
-        env={"requests":self.requests,"math":math}
+        from datetime import datetime
+        self.clock=MagicMock()
+        self.clock.time.return_value=1700000000
+        self.config={"HOMEASSISTANT":{}}
+        env={"requests":self.requests,"math":math,"datetime":datetime,"time":self.clock,"config":self.config}
         exec(PATCH["INPUT_HELPER"],env)
         self.read=env["_hpi_ha_number"]
 
@@ -91,6 +95,29 @@ class SensorInputTests(unittest.TestCase):
         self.requests.get.assert_called_once_with("http://ha",headers={},timeout=(3,5))
         self.response.raise_for_status.assert_called_once()
         self.response.__exit__.assert_called_once()
+
+    def test_room_temperature_uses_source_time_even_for_unchanged_value(self):
+        from datetime import datetime, timezone
+        def stamp(seconds_ago):
+            return datetime.fromtimestamp(1700000000-seconds_ago, timezone.utc).isoformat()
+        data={"state":"20.9", "last_reported":stamp(120), "last_updated":stamp(21600)}
+        self.response.json.return_value=data
+        read=lambda: self.read("http://ha", {}, -40, 80, 3, with_report=True)
+        self.assertEqual(read(), (20.9, 1700000000-120))
+        self.clock.time.return_value+=61
+        with self.assertRaises(ValueError):
+            read()
+        self.config["HOMEASSISTANT"]["temperature_report_max_age_sec"]="300"
+        self.assertEqual(read()[1],1700000000-120)
+        del data["last_reported"]
+        with self.assertRaises(ValueError):
+            read()
+        data["last_updated"]=stamp(60)
+        self.assertEqual(read()[1],1700000000-60)
+        for bad in (None, "2026-11-29T12:00:00", stamp(-100), "bad"):
+            data["last_updated"]=bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read()
 
     def test_missing_invalid_nonfinite_and_out_of_range(self):
         for data in ({},{"attributes":{"state":"21"}},[],{"state":True},{"state":"unknown"},

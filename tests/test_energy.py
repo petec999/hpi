@@ -198,6 +198,41 @@ class EnergyTests(unittest.TestCase):
             restarted.save(dict(m.cfg,manual_flow=1.2))
             self.assertEqual(EnergyMonitor({},path).climate_history()["contexts"],0)
 
+    def test_interval_preserves_history_and_old_settings_after_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"energy.json"
+            m=EnergyMonitor({},path)
+            m.save(dict(DEFAULT,enabled=True,energy="sensor.energy",flow_source="manual",manual_flow=1.15))
+            state=("co_run","eco / FLimit OFF",5,1000,1,35,True)
+            for t in range(0,601,30):
+                m.accept(t,state,{"energy":10+t/3600,"flow":1.15},1000+t)
+            m.record_cycles(1000,[(1000,1600,state[1])])
+            old_rows=list(m.rows)
+            previous=m.summary(600)
+            previous_experiment=dict(m.experiment)
+            m.save(dict(m.cfg,interval=60))
+            self.assertEqual(list(m.rows),old_rows)
+            self.assertIsNone(m.last)
+            self.assertEqual(m.experiment,previous_experiment)
+            # The cycle file still has the old polling interval.
+            restarted=EnergyMonitor({},path)
+            self.assertEqual(restarted.summary()["cycles"],previous["cycles"])
+            self.assertEqual(restarted.climate_history()["rows"][0]["seconds"],600)
+            m.accept(700,state,{"energy":99,"flow":1.15},1700)
+            self.assertEqual(list(m.rows),old_rows)
+
+    def test_source_identity_covers_manual_flow_meter_units_and_topic(self):
+        m=self.configured()
+        original=m.measurement_source(m.cfg)
+        self.assertTrue(m.valid_measurement_source(original))
+        self.assertEqual(m.measurement_source(dict(m.cfg, interval=60)),original)
+        for change in ({"manual_flow":1.5},{"energy":"sensor.new"},{"energy_unit":"Wh"},
+                       {"energy":"","power":"sensor.watts"},{"source":"mqtt","energy":"meter/kwh"},
+                       {"flow_source":"ha","flow":"sensor.flow"}):
+            updated=m.measurement_source(dict(m.cfg,**change))
+            self.assertTrue(m.valid_measurement_source(updated))
+            self.assertNotEqual(updated,original)
+
     def test_ui_patch(self):
         fixture=("""
 _WV_HTML = '<nav></nav>'

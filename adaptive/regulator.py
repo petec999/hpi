@@ -2247,7 +2247,7 @@ class ContinuousTrial:
         if phase=="run" and limit and s.requested_hz>0 and abs(s.hz-s.requested_hz)<=ExperimentGuard.FREQUENCY_TOLERANCE:
             capacity=(min(s.hz,s.requested_hz)>=limit-ExperimentGuard.LIMIT_TOLERANCE,
                       max(0,s.target-s.supply_temp),s.hz,s.requested_hz)
-        self.last=(s.now,wall,s.target,phase,capacity)
+        self.last=(s.now,wall,s.target,phase,capacity,s.hz)
         saved=self.resume_record
         if saved is not None:
             bounds=saved["bounds"]
@@ -2291,10 +2291,10 @@ class ContinuousTrial:
             if phase=="defrost" and previous[3]!="defrost":
                 self.stats["defrosts"]+=1
                 self.run_start=None
-            if phase=="run" and previous[3]=="idle":
+            if phase=="run" and previous[3]!="defrost" and previous[5]==0:
                 self.stats["starts"]+=1
                 self.run_start=s.now
-            if phase=="idle" and self.run_start is not None:
+            if not s.defrost and s.hz==0 and self.run_start is not None:
                 if s.now-self.run_start<600:
                     self.stats["short_cycles"]+=1
                 self.run_start=None

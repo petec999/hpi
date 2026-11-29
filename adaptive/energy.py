@@ -67,6 +67,7 @@ class EnergyMonitor:
         self.sync_lock=threading.Lock()
         self.cfg=dict(DEFAULT)
         self.generation=0
+        self.source_changed_at=None
         self.busy=False
         self.last_poll=None
         self.last=None
@@ -114,6 +115,32 @@ class EnergyMonitor:
         with self.lock:
             return dict(self.cfg)
 
+    @staticmethod
+    def same_history_settings(saved, current):
+        # Historical intervals already store their measured duration.
+        return isinstance(saved, dict) and dict(saved, interval=current["interval"]) == current
+
+    @staticmethod
+    def measurement_source(cfg):
+        meter = "energy" if cfg["energy"] else "power"
+        source = {"source": cfg["source"], meter: cfg[meter], meter+"_unit": cfg[meter+"_unit"],
+                  "flow_source": cfg["flow_source"]}
+        if cfg["flow_source"] == "manual":
+            source["manual_flow"] = cfg["manual_flow"]
+        elif cfg["flow_source"] in ("ha", "mqtt"):
+            source.update(flow=cfg["flow"], flow_unit=cfg["flow_unit"])
+        return source
+
+    @classmethod
+    def valid_measurement_source(cls, source):
+        if not isinstance(source, dict):
+            return False
+        try:
+            cfg = validate(dict(DEFAULT, **source, enabled=True))
+            return cls.measurement_source(cfg) == source
+        except (ValueError, TypeError):
+            return False
+
     def save(self,data):
         d=validate(data)
         self.check_topics(d)
@@ -133,6 +160,9 @@ class EnergyMonitor:
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
+            keep_history=self.same_history_settings(self.cfg, d)
+            if self.measurement_source(self.cfg)!=self.measurement_source(d):
+                self.source_changed_at=time.time()
             self.cfg=d
             self.generation+=1
             self.last_poll=self.last=None
@@ -140,6 +170,10 @@ class EnergyMonitor:
             self.current_at=None
             self.error=None
             self.mqtt_values={}
+            if keep_history:
+                self.climate_saved=None
+                self.save_climate(time.monotonic())
+                return
             self.rows.clear()
             self.session=None
             self.experiment={}
@@ -396,7 +430,7 @@ class EnergyMonitor:
             if self.cycle_path.is_symlink() or self.cycle_path.stat().st_size>16384:
                 raise ValueError("Invalid cycle file")
             d=json.loads(self.cycle_path.read_text())
-            if d["schema"]!=1 or d["settings"]!=self.cfg:
+            if d["schema"]!=1 or not self.same_history_settings(d["settings"], self.cfg):
                 return
             session=d["session"]
             if type(session) not in (int,float) or not math.isfinite(session) or session<=0:
@@ -525,7 +559,7 @@ class EnergyMonitor:
             if self.climate_path.is_symlink() or self.climate_path.stat().st_size>self.CLIMATE_MAX_BYTES:
                 raise ValueError("invalid climate file")
             data=json.loads(self.climate_path.read_text(encoding="utf-8"))
-            if data["schema"]!=1 or data["settings"]!=self.cfg:
+            if data["schema"]!=1 or not self.same_history_settings(data["settings"], self.cfg):
                 return
             rows=data["rows"]
             if not isinstance(rows,dict) or len(rows)>self.CLIMATE_MAX:
@@ -614,8 +648,11 @@ class EnergyMonitor:
                     self.net_add(result,mode,row)
             if mode not in result:
                 return None
-            return dict(self.net_result(result[mode],stop-start),flow_estimated=self.cfg["flow_source"]=="manual",
-                        electricity_estimated=not bool(self.cfg["energy"]))
+            energy=self.net_result(result[mode],stop-start)
+            if self.source_changed_at is not None and start<self.source_changed_at<=stop:
+                energy["cop_net"]=None
+            return dict(energy, measurement_source=self.measurement_source(self.cfg),
+                        flow_estimated=self.cfg["flow_source"]=="manual", electricity_estimated=not bool(self.cfg["energy"]))
 
     def meter_average_power(self,now):
         # Average over contiguous, measured counter increments only.

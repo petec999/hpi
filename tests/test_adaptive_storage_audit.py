@@ -326,6 +326,103 @@ class ExperimentGuardTests(unittest.TestCase):
         g.restore(dict(record,seconds=99999))
         self.assertIsNone(g.resume_record)
 
+    def test_window_counts_fact_edges_across_requested_frequency_transitions(self):
+        from adaptive.regulator import ContinuousTrial
+        g=ContinuousTrial(duration=1800)
+        for t in range(0,2701,30):
+            actual=25 if 1230<=t<1560 or t>=2100 else 0
+            requested=25 if actual or t in (1200,1560,2070) else 0
+            result=g.observe(self.sample(t,hz=actual,requested_hz=requested),21,1,21,19,True,1000+t)
+        self.assertEqual((result["starts"],result["short_cycles"]),(2,1))
+
+    def test_no_start_across_defrost_or_gap(self):
+        from adaptive.regulator import ContinuousTrial
+        g=ContinuousTrial(duration=1800)
+        for t in range(0,2101,30):
+            defrost=1200<=t<=1290
+            g.observe(self.sample(t,defrost=defrost,hz=0 if defrost else 25),21,1,21,19,True,1000+t)
+        self.assertEqual((g.stats["starts"],g.stats["short_cycles"]),(0,0))
+        g.observe(self.sample(2130,hz=0,requested_hz=0),21,1,21,19,True,3130)
+        for t in range(2250,3181,30):
+            g.observe(self.sample(t),21,1,21,19,True,1000+t)
+        self.assertEqual(g.stats["starts"],0)
+
+    def test_cop_windows_keep_separate_sources_and_legacy_progress(self):
+        from adaptive.energy import DEFAULT, EnergyMonitor
+        from adaptive.regulator import ContinuousTrial
+        since=time.time()-24000
+        mode="quiet + FLimit"
+        meter=EnergyMonitor({})
+        windows=[]
+        for i in range(6):
+            flow=1.0 if i<3 else 1.5
+            meter.save(dict(DEFAULT,enabled=True,energy="sensor.meter",flow_source="manual",manual_flow=flow))
+            trial=ContinuousTrial(duration=1800)
+            for t in range(0,2701,30):
+                now=i*3600+t
+                wall=since+now
+                meter.accept(now,("co_run",mode,3,since,1,35,True),{"energy":now/3600,"flow":flow},wall)
+                record=trial.observe(self.sample(now),21,1,21,19,True,wall)
+            record["energy"]=meter.window_summary(record["start"],record["stop"],mode,since)
+            windows.append(record)
+        self.assertAlmostEqual(windows[0]["energy"]["cop_net"],3.489)
+        self.assertAlmostEqual(windows[-1]["energy"]["cop_net"],5.2335)
+        combined=Runtime.combine_trial_windows(windows)
+        self.assertIsNone(combined["energy"]["cop_net"])
+        matching=Runtime.combine_trial_windows(windows[:3])
+        self.assertAlmostEqual(matching["energy"]["cop_net"],3.489)
+        self.assertEqual(matching["energy"]["measurement_source"]["manual_flow"],1)
+        # Old windows remain readable even without meter/flow identity.
+        del windows[0]["energy"]["measurement_source"]
+        self.assertIsNone(Runtime.combine_trial_windows(windows[:3])["energy"]["cop_net"])
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"experiment.json"
+            path.write_text(json.dumps({"schema":1,"session":{"since":since,"initial":["quiet",True],
+                "counts":[1,2,0,0,0,0],"windows":[[],[],windows,[],[],[]],
+                "continuous":[None,None,combined,None,None,None]}}))
+            for _ in range(2):
+                loaded=StorageAudit().runtime(path)
+                self.assertIsNone(loaded.experiment_error)
+                self.assertEqual(loaded.experiment_counts(),[1,2,0,0,0,0])
+                self.assertEqual(loaded.experiment_windows[2],windows)
+                self.assertEqual(loaded.experiment_continuous[2],combined)
+                loaded.save_guard_checkpoint()
+
+    def test_finished_schema_one_windows_stay_visible_without_restarting(self):
+        from adaptive.energy import DEFAULT, EnergyMonitor
+        since=time.time()-80000
+        totals=dict(seconds=10800,kwh=3.,paired_seconds=10800,paired_kwh=3.,net_heat_kwh=10.,
+                    defrost_kwh=0.,defrost_heat_kwh=0.,defrost_seconds=0,defrost_paired_seconds=0)
+        energy=dict(EnergyMonitor.net_result(totals,10800),flow_estimated=True,electricity_estimated=False)
+        finished=[]
+        for i in range(6):
+            start=since+i*12000
+            finished.append(dict(start=start,stop=start+10800,seconds=10800,blocks=6,room_min=21,room_max=21,
+                        outdoor_min=1,outdoor_max=1,target_min=32,target_max=32,run_seconds=10800,idle_seconds=0,
+                        transition_seconds=0,defrost_seconds=0,starts=2,short_cycles=1,defrosts=0,energy=dict(energy)))
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"learning.json"
+            state=path.with_name(".adaptive-experiment-v1.json")
+            raw=json.dumps({"schema":1,"session":{"since":since,"initial":["eco",False],"finished":True,
+                           "continuous":finished,"windows":[[] for _ in range(6)],"counts":[0]*6}})
+            state.write_text(raw)
+            path.with_name(".adaptive-owner-v1").write_text("manual\n")
+            r=Runtime({},path)
+            self.assertFalse(r.experiment_saved)
+            self.assertFalse(r.resume_requested)
+            self.assertEqual(r.control,"manual")
+            self.assertEqual(r.experiment_continuous,finished)
+            self.assertEqual(state.read_text(),raw)
+            def ranked():
+                return any("Najwyższy zaobserwowany COP" in note for note in r.experiment_comparison()["observations"])
+            self.assertFalse(ranked())
+            cfg=dict(DEFAULT,enabled=True,energy="sensor.meter",manual_flow=1.,flow_source="manual")
+            for record in r.experiment_continuous:
+                record["energy"]["measurement_source"]=EnergyMonitor.measurement_source(cfg)
+            self.assertTrue(ranked())
+            r.experiment_continuous[0]["energy"]["measurement_source"]["manual_flow"]=1.5
+            self.assertFalse(ranked())
+
     def test_winter_blocks_include_defrost_and_idle_and_reject_idle_only(self):
         from adaptive.regulator import ContinuousTrial
         g=ContinuousTrial(duration=1800)

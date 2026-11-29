@@ -94,7 +94,7 @@ def config_patch(source):
 
 
 INPUT_MARK = '# HPI CORE SENSOR INPUT GUARDS v1'
-INPUT_HELPER = '''# HPI CORE SENSOR INPUT GUARDS v1
+INPUT_HELPER_V1 = '''# HPI CORE SENSOR INPUT GUARDS v1
 def _hpi_ha_number(url, headers, minimum, maximum, timeout):
     # A transport/HTTP/JSON failure must use the existing sensor fallback,
     # never refresh the age of an old measurement.
@@ -112,11 +112,72 @@ def _hpi_ha_number(url, headers, minimum, maximum, timeout):
 
 '''
 
+INPUT_MARK_V2 = '# HPI CORE SENSOR INPUT GUARDS v2'
+INPUT_HELPER = """# HPI CORE SENSOR INPUT GUARDS v2
+def _hpi_ha_number(url, headers, minimum, maximum, timeout, *, with_report=False):
+    with requests.get(url, headers=headers, timeout=timeout) as response:
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("HA unexpected HTTP status")
+        data = response.json()
+    if not isinstance(data, dict) or "state" not in data or isinstance(data["state"], bool):
+        raise ValueError("HA missing or invalid state")
+    value = float(data["state"])
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError("HA sensor value out of range")
+    if not with_report:
+        return round(value, 1)
+    stamp = data.get("last_reported") or data.get("last_updated")
+    if not isinstance(stamp, str):
+        raise ValueError("HA missing report time")
+    reported = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if reported.utcoffset() is None:
+        raise ValueError("HA report time has no timezone")
+    now = time.time()
+    timestamp = reported.timestamp()
+    if not -5 <= now - timestamp <= _hpi_ha_temp_max_age():
+        raise ValueError("HA temperature report outside freshness limit")
+    return round(value, 1), min(now, timestamp)
+
+def _hpi_ha_temp_max_age():
+    try:
+        seconds = int(config["HOMEASSISTANT"].get("temperature_report_max_age_sec", 180))
+    except (ValueError, TypeError, KeyError):
+        return 180
+    return seconds if 30 <= seconds <= 1800 else 180
+
+"""
+
+def upgrade_temperature_reports(source):
+    replacements = (
+        (INPUT_HELPER_V1, INPUT_HELPER),
+        ("response = _hpi_ha_number(url, headers, -40.0, 80.0, (3, 5))",
+         "response, reported = _hpi_ha_number(url, headers, -40.0, 80.0, (3, 5), with_report=True)"),
+        ("_update_primary_temp('intemp', response, 'ha')",
+         "_update_primary_temp('intemp', response, 'ha', reported)"),
+        ("return _hpi_ha_number(url, headers, -55.0, 125.0, 3)",
+         "return _hpi_ha_number(url, headers, -55.0, 125.0, 3, with_report=True)"),
+        ("                _update_primary_temp('outtemp', t, 'ha')",
+         "                t, reported = t\n                _update_primary_temp('outtemp', t, 'ha', reported)"),
+        ("_set_temp_meta('outtemp', 'forced', src='ha', age_sec=0)",
+         "_set_temp_meta('outtemp', 'forced', src='ha', age_sec=time.time() - reported)"),
+        ("def _update_primary_temp(key, value, src):", "def _update_primary_temp(key, value, src, reported=None):"),
+        ("    _temp_primary[key]['ts'] = time.time()", "    stamp = time.time() if reported is None else reported\n    _temp_primary[key]['ts'] = stamp"),
+        ("    _set_temp_meta(key, 'ok', src=src, age_sec=0)", "    _set_temp_meta(key, 'ok', src=src, age_sec=time.time() - stamp)"),
+    )
+    for old, new in replacements:
+        if source.count(old) != 1:
+            raise ValueError("Unexpected HA report migration anchor: " + old[:80])
+        source = source.replace(old, new, 1)
+    return source
+
 def input_patch(source):
-    if INPUT_MARK in source:
+    if INPUT_MARK_V2 in source:
         if INPUT_HELPER not in source:
             raise ValueError("Modified sensor input guard")
         return source
+    if INPUT_MARK in source:
+        return upgrade_temperature_reports(source)
 
     def once(old, new):
         nonlocal source
@@ -156,7 +217,8 @@ def input_patch(source):
          "        try:\n            if not _pump_frame_fresh('R241'):\n                return None\n            f = float(PyHaier.GetTao(list(R241)))")
     once("                float(_i)\n                float(_o)\n                return True",
          "                if not all(math.isfinite(float(x)) for x in (_i, _o)):\n                    raise ValueError('Nonfinite startup temperature')\n                return True")
-    once("def GetInsideTemp(param):",INPUT_HELPER+"def GetInsideTemp(param):")
+    once("def GetInsideTemp(param):",INPUT_HELPER_V1+"def GetInsideTemp(param):")
+    source=upgrade_temperature_reports(source)
     compile(source,'main.py','exec')
     return source
 

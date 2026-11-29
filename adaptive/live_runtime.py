@@ -17,6 +17,8 @@ class Runtime:
     PERIOD=30
     EXPERIMENT_LEVELS=(("eco",False),("quiet",False),("quiet",True),("eco",True),("turbo",True),("turbo",False))
     EXPERIMENT_CYCLES=3
+    # Up to 36 retained windows, including sensor IDs, and six summaries.
+    EXPERIMENT_MAX_BYTES=128*1024
     SIZES={"R101":6,"R141":16,"R201":1,"R241":22}
     def __init__(self,g,learning_path=None):
         self.g=g
@@ -86,7 +88,7 @@ class Runtime:
         if self.experiment_path is None:
             return
         try:
-            if self.experiment_path.is_symlink() or self.experiment_path.stat().st_size>32768:
+            if self.experiment_path.is_symlink() or self.experiment_path.stat().st_size>self.EXPERIMENT_MAX_BYTES:
                 raise ValueError("invalid experiment checkpoint")
             data=json.loads(self.experiment_path.read_text(encoding="utf-8"))
             if not isinstance(data,dict) or data.get("schema")!=1 or "session" not in data:
@@ -276,10 +278,12 @@ class Runtime:
                 ekeys={"seconds","kwh","paired_seconds","paired_kwh","net_heat_kwh","defrost_kwh","defrost_heat_kwh",
                        "defrost_seconds","defrost_paired_seconds","paired_fraction","time_fraction","cop_net",
                        "flow_estimated","electricity_estimated"}
-                if not isinstance(energy,dict) or set(energy)!=ekeys or any(type(energy[k]) is not bool for k in ("flow_estimated","electricity_estimated")):
+                if not isinstance(energy,dict) or set(energy)-{"measurement_source"}!=ekeys or any(type(energy[k]) is not bool for k in ("flow_estimated","electricity_estimated")):
                     raise ValueError("Invalid continuous energy")
+                if "measurement_source" in energy and not EnergyMonitor.valid_measurement_source(energy["measurement_source"]):
+                    raise ValueError("Invalid COP measurement source")
                 for k,v in energy.items():
-                    if k in ("flow_estimated","electricity_estimated") or v is None and k in ("cop_net","time_fraction"):
+                    if k in ("flow_estimated","electricity_estimated","measurement_source") or v is None and k in ("cop_net","time_fraction"):
                         continue
                     if type(v) not in (int,float) or not math.isfinite(v):
                         raise ValueError("Invalid continuous energy value")
@@ -1070,7 +1074,10 @@ class Runtime:
             e["electricity_estimated"]=any(x["electricity_estimated"] for x in energy)
             # Missing/changed source provenance or mixed weather means descriptive
             # energy only, not a comparable COP.
-            if (len(energy)!=len(group) or len({(x["flow_estimated"],x["electricity_estimated"]) for x in energy})!=1
+            source=energy[0].get("measurement_source")
+            if source is not None and all(x.get("measurement_source")==source for x in energy):
+                e["measurement_source"]=source
+            if (len(energy)!=len(group) or "measurement_source" not in e
                     or any(x["cop_net"] is None for x in energy)
                     or result["outdoor_max"]-result["outdoor_min"]>2
                     or result["target_max"]-result["target_min"]>1):
@@ -1124,14 +1131,15 @@ class Runtime:
             if (max(c["outdoor_max"] for c in windows)-min(c["outdoor_min"] for c in windows)<=2
                     and max(c["target_max"] for c in windows)-min(c["target_min"] for c in windows)<=1
                     and max(c["room_max"] for c in windows)-min(c["room_min"] for c in windows)<=.5
-                    and len({(c["energy"]["flow_estimated"],c["energy"]["electricity_estimated"]) for c in windows})==1):
+                    and windows[0]["energy"].get("measurement_source") is not None
+                    and all(c["energy"].get("measurement_source")==windows[0]["energy"]["measurement_source"] for c in windows)):
                 best=max(c["energy"]["cop_net"] for c in windows)
                 labels=[r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF") for r in measured
                         if best-r["continuous"]["energy"]["cop_net"]<.05]
                 observations.append("Najwyższy zaobserwowany COP netto w porównywalnych oknach: "+", ".join(labels)+
                     ". Wynik wstępny, nie wybór automatyczny.")
             else:
-                observations.append("Okna energetyczne mają różne warunki – bez rankingu COP.")
+                observations.append("Brak rankingu COP przy różnicy warunków lub niepotwierdzonej zgodności źródeł pomiaru.")
         for r in result:
             records=([r["continuous"]] if r["continuous"] else r["windows"])
             cap=[w["capacity"] for w in records if w.get("capacity")]
@@ -1239,7 +1247,6 @@ class Runtime:
                 group.append(trial)
             if len(group)>=6:
                 self.experiment_continuous[current_index]=self.combine_trial_windows(group)
-                self.experiment_windows[current_index]=[]
             try:
                 self.save_guard_checkpoint()
                 self.report_event("confirmed","Okno eksploatacji 30 min: "+self.status["actual"]+
@@ -1733,7 +1740,10 @@ class Runtime:
         # Primary timestamp comes from the actual successful sensor read, not UI status age.
         try:
             row=self.g.get("_temp_primary",{}).get(key,{})
-            if self.raw(key+"_status")!="ok" or not 0<=wall-self.number(row.get("ts"))<=180:
+            max_age=180
+            if row.get("src")=="ha" and "_hpi_ha_temp_max_age" in self.g:
+                max_age=self.g["_hpi_ha_temp_max_age"]()
+            if self.raw(key+"_status")!="ok" or not 0<=wall-self.number(row.get("ts"))<=max_age:
                 return None
             value=self.number(row.get("value"))
             return value if abs(value-self.number(self.raw(key)))<=0.11 else None

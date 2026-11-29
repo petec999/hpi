@@ -422,6 +422,47 @@ class RuntimeTest(unittest.TestCase):
             self.r.choose("manual","manual")
             self.assertFalse(Runtime(self.g,path).resume_requested)
 
+    def test_schema_one_active_session_resumes_partial_without_recounting(self):
+        from adaptive.regulator import ContinuousTrial, Sample
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"learning.json"
+            since=time.time()-20000
+            trial=ContinuousTrial(duration=1800)
+            for t in range(0,1501,30):
+                s=Sample(t,32,30,32,40,40,"turbo",True,True,False,True)
+                trial.observe(s,21,1,21,19,True,since+18440+t)
+            checkpoint=trial.checkpoint()
+            self.assertEqual(checkpoint["seconds"],600)
+            window=dict(start=since+900,stop=since+2700,seconds=1800,room_min=21,room_max=21,
+                        outdoor_min=1,outdoor_max=1,target_min=32,target_max=32,run_seconds=1800,
+                        idle_seconds=0,transition_seconds=0,defrost_seconds=0,starts=2,short_cycles=1,defrosts=0,energy=None)
+            metrics=[[[since+100,900,25,3,1]],[],[],[],[],[]]
+            session={"since":since,"initial":["eco",False],"counts":[1,0,0,0,0,0],
+                     "watermark":since+100,"metrics":metrics,"guard_reference":21,"partial_window":checkpoint,
+                     "windows":[[window],[],[],[],[],[]]}
+            (path.parent/".adaptive-experiment-v1.json").write_text(json.dumps({"schema":1,"session":session}))
+            (path.parent/".adaptive-owner-v1").write_text("experiment\n")
+            self.r=Runtime(self.g,path)
+            self.r.fresh_room_sensor=lambda key,wall: 21 if key=="intemp" else 1
+            for _ in range(2):
+                self.now.return_value+=30
+                self.refresh()
+                self.r.tick()
+            self.assertEqual(self.r.control,"experiment")
+            self.assertEqual(self.r.continuous_trial.checkpoint(),checkpoint)
+            loaded=Runtime(self.g,path)
+            self.assertTrue(loaded.resume_requested)
+            self.assertEqual(loaded.continuous_trial.checkpoint(),checkpoint)
+            self.assertEqual(loaded.experiment_since,since)
+            self.assertEqual(loaded.experiment_counts(),session["counts"])
+            self.assertEqual(loaded.experiment_metrics,metrics)
+            self.assertEqual(loaded.experiment_windows[0],[window])
+            self.assertEqual(loaded.experiment_watermark,session["watermark"])
+            self.assertEqual(loaded.experiment_initial,("eco",False))
+            self.assertFalse(self.writes)
+
     def test_experiment_checkpoint_manual_resume_and_new_session(self):
         with tempfile.TemporaryDirectory() as td:
             path=Path(td)/"learning.json"
