@@ -748,15 +748,18 @@ class DeferredInstallTests(unittest.TestCase):
             self.assertIn(self.main,call.kwargs["expected"])
         self.assertEqual(self.sleep.call_count,2)
 
-    def test_no_action_for_already_installed_and_no_unattended_bootstrap(self):
+    def test_already_installed_and_legacy_panel_bootstrap(self):
         self.plan.return_value=[]
         self.install["apply_when_idle"](self.root)
         self.check.assert_not_called()
         self.plan.return_value=[(self.main,b"old",b"new")]
         self.main.write_text("old app")
-        with self.assertRaisesRegex(RuntimeError,"lacks automatic idle telemetry"):
+        from unittest.mock import patch
+        with patch.dict(self.install["apply_when_idle"].__globals__,LocalPanelIdle=lambda root: "local panel"):
             self.install["apply_when_idle"](self.root)
-        self.apply.assert_not_called()
+        self.check.assert_called_once_with(panel="local panel")
+        self.assertEqual(self.apply.call_args.kwargs["panel"],"local panel")
+        self.assertIs(self.apply.call_args.kwargs["confirmed"],False)
 
     def test_a_real_install_failure_is_not_retried(self):
         self.apply.side_effect=RuntimeError("file changed")
@@ -764,6 +767,72 @@ class DeferredInstallTests(unittest.TestCase):
             self.install["apply_when_idle"](self.root)
         self.apply.assert_called_once()
         self.sleep.assert_not_called()
+
+class PanelIdleTests(unittest.TestCase):
+    def setUp(self):
+        import runpy
+        from unittest.mock import Mock, patch
+        module=runpy.run_path(str(Path(__file__).resolve().parents[1]/"tools/install-adaptive-preview.py"))
+        cls=module["LocalPanelIdle"]
+        self.blocked=module["MaintenanceBlocked"]
+        self.panel=cls.__new__(cls)
+        self.panel.samples=[]
+        self.panel.invocation=None
+        self.state={"control_ready":True,"adaptive":{"ready":True,"zone":"normal","pending":False,"fault":None,
+            "activation_blocker":None,"auto_resume_pending":False,"experiment_resume_pending":False,
+            "capacity_live":{"state":"idle","fact":0,"fset":0}},"values":{"defrost":False,"fact":0,"fset":0},
+            "frames":{"r141":{"fresh":True,"age_s":1},"r241":{"fresh":True,"age_s":1}}}
+        self.panel.read=Mock(return_value=self.state)
+        self.clock=Mock()
+        clock_patch=patch.dict(cls.observe.__globals__,time=SimpleNamespace(monotonic=self.clock))
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+
+    def observe(self,at,invocation="instance"):
+        self.clock.return_value=at
+        return self.panel.observe(invocation)
+
+    def test_three_distinct_idle_observations_and_immediate_veto(self):
+        for at in (0,1,29,45):
+            self.assertFalse(self.observe(at))
+        self.assertTrue(self.observe(60))
+        self.assertTrue(self.observe(61))
+        self.state["values"]["fset"]=1
+        self.assertFalse(self.observe(62))
+        self.state["values"]["fset"]=0
+        self.assertFalse(self.observe(63))
+
+    def test_stale_frames_gap_restart_and_protection_reset_the_window(self):
+        self.observe(0)
+        self.observe(30)
+        self.state["frames"]["r241"]["age_s"]=31
+        self.assertFalse(self.observe(60))
+        self.state["frames"]["r241"]["age_s"]=1
+        self.observe(90)
+        self.observe(120)
+        self.assertFalse(self.observe(155,"other instance"))
+        self.assertFalse(self.observe(185,"other instance"))
+        self.assertFalse(self.observe(240,"other instance"))
+        self.observe(270,"other instance")
+        self.state["values"]["defrost"]=True
+        self.assertFalse(self.observe(300,"other instance"))
+        self.assertEqual(self.panel.samples,[])
+
+    def test_panel_outage_and_stale_optimistic_zero(self):
+        from urllib.error import URLError
+        self.observe(0)
+        self.observe(30)
+        self.panel.read.side_effect=URLError("offline")
+        with self.assertRaises(self.blocked):
+            self.observe(60)
+        self.assertEqual(self.panel.samples,[])
+        self.panel.read.side_effect=None
+        self.state["adaptive"]["capacity_live"]["fact"]=40
+        self.assertFalse(self.observe(90))
+        self.assertFalse(self.panel.samples)
+        self.state["adaptive"]["capacity_live"]["fact"]=0
+        self.clock.side_effect=[100,108]
+        self.assertFalse(self.panel.observe("instance"))
 
 if __name__ == "__main__":
     unittest.main()
