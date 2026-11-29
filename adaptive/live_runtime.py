@@ -12,6 +12,54 @@ from adaptive.regulator import Regulator, Sample, LEVELS, Learning, STOP_HYSTERE
 class SelectionBlocked(ValueError):
     """Safe, fixed activation reason exposed to authenticated UI."""
 
+class HeaterReductionWatch:
+    """Record Auto decisions made during a sustained CO heater request."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start = self.last = self.context = None
+        self.announced = False
+        self.last_proposal = None
+
+    def observe(self, report, sample, frame_at, decision, water_gap, water_minutes, trend_band):
+        if sample.target - sample.supply_temp < water_gap:
+            self.reset()
+            return
+        context = (sample.target, water_gap, water_minutes)
+        if self.context != context or not 0 <= frame_at - self.last <= 65:
+            self.reset()
+            self.start = frame_at
+            self.context = context
+        self.last = frame_at
+        minutes = (frame_at - self.start) / 60
+        if minutes < water_minutes or decision is None or decision.supply_trend is None:
+            return
+        # The regulator reports the slope of target minus supply.
+        supply_rise = -decision.supply_trend
+        if supply_rise > trend_band:
+            self.last_proposal = None
+            return
+        readings = (f"A4A i niedobór przez {minutes:.0f} min CO. "
+                    f"Zasilanie {sample.supply_temp:g}°C, zadana {sample.target:g}°C, "
+                    f"trend {supply_rise:+.2f} K/min, Fact/Fset {sample.hz:g}/{sample.requested_hz:g} Hz.")
+        if not self.announced:
+            report.event("heater_co_shortfall", "auto", readings)
+            self.announced = True
+        if decision.reason not in ("reduce before overshoot", "probe lower capacity"):
+            self.last_proposal = None
+            return
+        proposal = (decision.current, decision.proposed, decision.risk)
+        if proposal != self.last_proposal:
+            def label(index):
+                mode, limited = LEVELS[index]
+                return mode.capitalize() + (" + FLimit" if limited else " / FLimit OFF")
+            stop = decision.risk == "cycling_risk"
+            reason = "Ochrona przed STOP" if stop else "Redukcja proponowana przez Auto"
+            detail = f"{reason}: {label(decision.current)} → {label(decision.proposed)}. {readings}"
+            report.event("heater_stop_reduction" if stop else "heater_reduction", "auto", detail)
+            self.last_proposal = proposal
+
 class CapacityResponse:
     """Follow an acknowledged Auto increase through two observation deadlines."""
     def __init__(self):
@@ -88,6 +136,18 @@ class CapacityResponse:
 
 
 class Runtime:
+    OWNER_NAMES={"auto":"Auto","legacy":"standardowa automatyka HaierPi","manual":"sterowanie ręczne",
+                 "shadow":"obserwacja","experiment":"test aktywny"}
+    RISK_NAMES={"paused":"Oczekiwanie","balanced":"Stabilizacja lub obserwacja","shortfall":"Ryzyko niedogrzania wody",
+                "surplus":"Nadwyżka ciepła","efficiency_probe":"Próba pracy na niższej mocy",
+                "cycling_risk":"Ryzyko zatrzymania sprężarki","cycling_risk_at_minimum":"Ryzyko zatrzymania przy najniższym ustawieniu",
+                "surplus_at_minimum":"Nadwyżka ciepła przy najniższym ustawieniu"}
+    CAPACITY_NAMES={"unavailable":"Brak danych do oceny ogrzewania","idle":"Postój sprężarki",
+                    "transition":"Rozruch lub zmiana obrotów","unknown_limit":"Nieznana częstotliwość odniesienia",
+                    "modulating_sufficient":"Sprężarka moduluje · odchylenie poniżej progu niedoboru",
+                    "modulating_shortfall":"Sprężarka moduluje · zasilanie za chłodne",
+                    "limited_sufficient":"Przy częstotliwości odniesienia · odchylenie poniżej progu niedoboru",
+                    "limited_shortfall":"Przy częstotliwości odniesienia · zasilanie za chłodne"}
     MAX_AGE=60
     PERIOD=30
     EXPERIMENT_LEVELS=(("eco",False),("quiet",False),("quiet",True),("eco",True),("turbo",True),("turbo",False))
@@ -110,6 +170,7 @@ class Runtime:
         self.reg=Regulator()
         self.learning=Learning(learning_path,g.get("logging"))
         self.capacity_response=CapacityResponse()
+        self.heater_reductions=HeaterReductionWatch()
         self.reason_published={}
         self.capacity_learning=CapacityLearning(Path(learning_path).with_name(".adaptive-capacity-v1.json") if learning_path else None)
         self.learning_before=None
@@ -153,7 +214,8 @@ class Runtime:
         self.partial_saved_at=None
         self.last_tick=0
         self.pending=None
-        self.status={"reason":"Waiting for valid boot telemetry" if self.resume_requested else "Legacy/Manual; no adaptive writes","risk":"paused"}
+        self.status={"reason":"Waiting for valid boot telemetry" if self.resume_requested else "Legacy/Manual; no adaptive writes",
+                     "reason_pl":"Po uruchomieniu czekam na świeże pomiary pompy" if self.resume_requested else "Adaptive nie steruje teraz pompą","risk":"paused"}
         self.fault=None
         self.invalid_since=None
         self.ready_log_frames=None
@@ -702,6 +764,7 @@ class Runtime:
                 # Disarm immediately, but do not send competing commands.
                 if mode in ("manual","shadow"):
                     self.control="manual"
+                    self.heater_reductions.reset()
                     self.resume_requested=False
                     self.persist_owner("manual")
                     return
@@ -765,8 +828,9 @@ class Runtime:
             self.fault=None
             self.invalid_since=None
             self.reg=Regulator()
+            self.heater_reductions.reset()
             self.idle_frame=None
-            self.status={"reason":"control selected: "+mode,"risk":"paused"}
+            self.status={"reason":"control selected: "+mode,"reason_pl":"Wybrany sposób sterowania: "+self.OWNER_NAMES[mode],"risk":"paused"}
 
     def fail(self,reason):
         self.report_event("fault",reason)
@@ -781,13 +845,30 @@ class Runtime:
             reason+="; "+str(self.resume_error)
         self.reg=Regulator()
         self.fault=reason
-        self.status={"reason":reason,"risk":"paused"}
+        self.status={"reason":reason,"reason_pl":self.display_reason(None,reason),"risk":"paused"}
         self.g["logging"].warning("Adaptive modulation disarmed: %s",reason)
 
     @staticmethod
     def display_reason(s,reason):
         # Presentation only: never change the decision, thresholds or timing.
         labels={
+            "hold: settling, balanced or recovering":"Adaptive utrzymuje poziom mocy i obserwuje temperatury",
+            "external control owns outputs":"Ustawieniami pompy steruje inny tryb",
+            "unknown preset or relay":"Nie udało się odczytać trybu pompy lub stanu ogranicznika",
+            "experiment interrupted by priority zone":"Test przerwany przez priorytetową strefę temperatury zewnętrznej",
+            "experiment interrupted by priority write":"Test przerwany przez polecenie o wyższym priorytecie",
+            "command readback unavailable":"Brak odczytu potwierdzającego polecenie",
+            "command readback did not match":"Pompa odczytała inne ustawienie niż wysłane",
+            "telemetry lost; manual hold":"Brak aktualnych pomiarów. Adaptive przeszedł na sterowanie ręczne",
+            "controller exception":"Błąd regulatora. Adaptive przeszedł na sterowanie ręczne",
+            "waiting for four recent complete frames":"Oczekiwanie na komplet świeżych danych z pompy",
+            "unknown boolean state":"Nieznany stan sygnału pompy",
+            "unknown valve":"Nie udało się ustalić położenia zaworu CO/CWU",
+            "defrost disagreement":"Odczyty stanu odszraniania są niespójne",
+            "unknown preset readback":"Nie udało się odczytać trybu pompy",
+            "invalid numeric data":"Nieprawidłowa wartość w pomiarach pompy",
+            "nonfinite data":"Brak poprawnej wartości liczbowej w pomiarach pompy",
+            "invalid error":"Nie udało się odczytać kodu błędu pompy",
             "hold: inverter ramping down":"Falownik już obniża częstotliwość zadaną i rzeczywistą",
             "hold: stabilizing after start or change":"Trwa stabilizacja po starcie lub zmianie poziomu",
             "hold: learned lower capacity shortfall":"Pominięto próbę redukcji – niższy poziom wcześniej nie pokrywał zapotrzebowania",
@@ -806,12 +887,19 @@ class Runtime:
             "increase available capacity":"Potwierdzony niedobór – zwiększenie dostępnej mocy",
             "restore previous capacity; reduction failed":"Powrót do poprzedniej mocy po nieskutecznej redukcji",
         }
-        if reason in labels:
-            return labels[reason]
+        message, separator, extra=reason.partition("; ")
+        if reason in labels or message in labels:
+            return labels.get(reason) or labels[message]+separator+extra
+        if "FLimit" in message and "readback mismatch" in message:
+            return "Odczyt ogranicznika częstotliwości (FLimit) różni się od wysłanego ustawienia"+separator+extra
+        if "preset write not acknowledged" in message:
+            return "Pompa nie potwierdziła zmiany trybu pracy"+(separator+extra if extra and extra!="waiting for readback" else "")
         if reason=="collecting samples":
             return "Zbieranie pomiarów – oczekiwanie na stabilny odczyt"
         if reason!="paused: operating state or data invalid":
             return reason
+        if s is None:
+            return "Regulacja wstrzymana. Warunki pracy lub pomiary nie pozwalają na decyzję"
         values=(s.now,s.target,s.return_temp,s.supply_temp,s.hz,s.requested_hz)
         if not s.fresh or not all(type(v) in (int,float) and math.isfinite(v) for v in values):
             return "Brak aktualnych lub poprawnych pomiarów"
@@ -965,11 +1053,30 @@ class Runtime:
             data["heater_counter"]=self.heater_view()
             data["capacity_responses"]=[]
             for event in data["events"]:
+                detail=event["detail"]
+                if event["kind"]=="owner" and detail.startswith("selected "):
+                    event["detail_pl"]="Wybrany sposób sterowania: "+self.OWNER_NAMES.get(detail[9:],detail[9:])
+                elif event["kind"]=="fault":
+                    event["detail_pl"]=self.display_reason(None,detail)
+                elif event["kind"] in ("issued","confirmed"):
+                    fields=detail.split(" | ")
+                    if len(fields)==3 and fields[2].startswith("Two "):
+                        fields[1]=self.display_reason(None,fields[1])
+                        fields[2]=fields[2].replace("Two ","zasilanie ").replace(" / target ","°C, zadana ")+"°C"
+                    event["detail_pl"]=" · ".join(fields).replace("idle: ","Podczas postoju: ").replace("FLimit False","limit wyłączony").replace("FLimit True","limit włączony").replace("actual/requested","częstotliwość rzeczywista/zadana")
+                elif event["kind"]=="learning" and " score=" in detail:
+                    context,score=detail.rsplit(" score=",1)
+                    result={"-1":"po redukcji zabrakło ciepła","0":"bez wyraźnej przewagi","1":"po redukcji pozostała nadwyżka lub ryzyko zatrzymania"}
+                    if score in result:
+                        event["detail_pl"]="Wynik próby: "+result[score]+". Grupa pomiarów: "+context
                 if event["kind"]=="capacity_response":
                     try:
                         record=json.loads(event["detail"])
                         if isinstance(record,dict):
                             data["capacity_responses"].append(dict(record,at=event["at"]))
+                            stage={"before":"przed zmianą","+5min":"5 min po zmianie","+15min":"15 min po zmianie"}.get(record.get("stage"))
+                            if stage:
+                                event["detail_pl"]="Pomiar "+stage+". Wyniki w tabeli reakcji po zwiększeniu mocy."
                     except ValueError:
                         pass
             return data
@@ -1565,6 +1672,7 @@ class Runtime:
             return
         sample_for_response=None
         response_frame_at=None
+        decision=None
         try:
             self.last_tick=now
             try:
@@ -1650,7 +1758,8 @@ class Runtime:
                 elif self.control in ("auto","experiment") and now-self.invalid_since>=180:
                     self.fail("telemetry lost; manual hold")
                 else:
-                    self.status={"reason":str(e),"risk":"paused"}
+                    detail=self.display_reason(None,str(e))
+                    self.status={"reason":str(e),"reason_pl":detail if detail!=str(e) else "Oczekiwanie na poprawny odczyt pompy","risk":"paused"}
                 return
             self.invalid_since=None
             if self.pending:
@@ -1689,7 +1798,7 @@ class Runtime:
                 return
             if self.control=="manual":
                 if self.fault is None:
-                    self.status={"reason":"manual control; no adaptive writes","risk":"paused"}
+                    self.status={"reason":"manual control; no adaptive writes","reason_pl":"Sterowanie ręczne. Adaptive obserwuje pracę pompy","risk":"paused"}
                 return
             if zone!="normal" or s.dhw or s.defrost or s.override or s.error or abs(curve-s.target)>1:
                 self.idle_frame=None
@@ -1715,6 +1824,7 @@ class Runtime:
                 self.reg.cfg=self.learning.settings(s,outdoor)
             d=self.reg.step(s,control=self.control,stop_offset=stop_offset,
                             capacity_model=self.capacity_learning,outdoor=self.fresh_room_sensor("outtemp",time.time()))
+            decision=d
             label=lambda i: None if i is None else LEVELS[i][0]+("+FLimit" if LEVELS[i][1] else "")
             self.status={"reason":d.reason,"reason_pl":self.display_reason(s,d.reason),"risk":d.risk,"actual":label(d.current),
                          "proposed":label(d.proposed),"target":s.target,
@@ -1777,6 +1887,18 @@ class Runtime:
                     self.publish_reason(now)
                 except Exception:
                     self.g["logging"].exception("Adaptive diagnostic sample unavailable")
+                try:
+                    if (sample_for_response is not None and self.control=="auto"
+                            and self.activation_reason(s,zone,curve) is None and self.flag(self.raw("pch"))
+                            and s.heating and min(s.hz,s.requested_hz)>0 and frames["R141"][1][3]&0x0100):
+                        guard=self.experiment_guard.cfg
+                        self.heater_reductions.observe(self.report,s,frames["R141"][0],decision,
+                            guard["water_gap"],guard["water_minutes"],self.reg.cfg.trend_band)
+                    else:
+                        self.heater_reductions.reset()
+                except Exception:
+                    self.heater_reductions.reset()
+                    self.g["logging"].exception("Adaptive heater observation unavailable")
                 self.lock.release()
 
     def maintenance_observation(self):
@@ -1960,7 +2082,7 @@ class Runtime:
         if self.experiment_error:
             warnings.append(self.experiment_error)
         if self.fault:
-            warnings.append(self.fault)
+            warnings.append(self.display_reason(None,self.fault))
         with self.frames_lock:
             stamps={k:v[0] for k,v in self.frames.items()}
         now=time.monotonic()
@@ -2041,7 +2163,7 @@ class Runtime:
                 capacity_live={"fact":s.hz,"fset":s.requested_hz,"limit_hz":limit,
                                "utilization_pct":100*s.hz/limit if limit and valid else None,
                                "deficit_k":s.target-s.supply_temp if valid else None,
-                               "state":state,"state_seconds":seconds}
+                               "state":state,"state_pl":self.CAPACITY_NAMES[state],"state_seconds":seconds}
                 if blocker is not None or self.pending is not None or not self.flag(self.raw("pch")) or not self.gpio("heatdemandpin"):
                     model["start_eta_min"]=model["stop_eta_min"]=None
             except Exception:
@@ -2050,7 +2172,9 @@ class Runtime:
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
             return dict(self.status,capacity_live=capacity_live,capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
+                        risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
                         ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
+                        fault_pl=self.display_reason(None,self.fault) if self.fault else None,
                         auto_resume_pending=self.resume_requested and getattr(self,"resume_mode",None)!="experiment",
                         experiment_resume_pending=self.resume_requested and getattr(self,"resume_mode",None)=="experiment",owner_storage_error=self.resume_error,threshold_model=model,
                         heater=self.heater_view(),curve_settings=self.curve_settings(),learning=self.learning.summary(),hysteresis=self.observer.summary(),

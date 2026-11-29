@@ -390,11 +390,11 @@ def guard_api(source):
 def status_ui(html):
     old=' $("am-reason").textContent=v.fault||v.reason||"Brak odczytu.";'
     new=' $("am-reason").textContent=v.fault||v.reason_pl||v.reason||"Brak odczytu.";'
-    if new not in html:
+    if old in html:
         html=once(html,old,new)
     old=' $("am-risk").textContent=v.risk||"—";'
     new=' $("am-risk").textContent=({paused:"Oczekiwanie",balanced:"Stabilizacja / obserwacja",surplus:"Nadwyżka mocy",shortfall:"Niedobór mocy",cycling_risk:"Ryzyko taktowania",cycling_risk_at_minimum:"Ryzyko taktowania przy minimum",surplus_at_minimum:"Nadwyżka przy minimum",efficiency_probe:"Próba redukcji mocy"})[v.risk]||v.risk||"—";'
-    if new not in html:
+    if old in html:
         html=once(html,old,new)
     if 'id="am-return-temp"' not in html:
         html=once(html,'<div class="metric"><span>Prognozowana nadwyżka</span>', '<div class="metric"><span>Twi – powrót</span><strong id="am-return-temp">—</strong></div><div class="metric"><span>Próg STOP (założenie)</span><strong id="am-stop-target">—</strong></div><div class="metric"><span>Do progu STOP</span><strong id="am-stop-margin">—</strong></div><div class="metric"><span>Trend Twi</span><strong id="am-return-trend">—</strong></div><div class="metric"><span>Prognoza Twi względem nastawy</span>')
@@ -832,6 +832,75 @@ def heater_status_api(source):
         source=once(source,line,"_WV_HTML = "+repr(html))
     return source
 
+def adaptive_labels(html, report):
+    if report:
+        headings = {
+            "Próby ciągłe (oddzielnie od cykli)": "Próby podczas ciągłej pracy sprężarki",
+            "Wyuczone konteksty": "Czego regulator nauczył się w różnych warunkach",
+            "Wykorzystanie konfiguracji Auto podczas pracy Fact": "Czas pracy sprężarki na poszczególnych ustawieniach Auto",
+            "Charakterystyka wydajności CO — uczenie pasywne": "Które ustawienia wystarczały do ogrzania wody",
+            "Model START / STOP": "Przy jakiej temperaturze sprężarka rusza i zatrzymuje się",
+        }
+        for old, new in headings.items():
+            html = html.replace("<h2>"+old+"</h2>", "<h2>"+new+"</h2>")
+        html = html.replace('"Fact / Fset (Hz)"','"Sprężarka: rzeczywista / zadana (Hz)"')
+        html = html.replace('"Two − cel (K)"','"Zasilanie minus zadana (K)"')
+        html = html.replace('"Zakłócenia od zmiany"','"Co wpłynęło na pomiar"')
+        if "const adaptiveEventNames=" not in html:
+            html = once(html,'function paint(d){','''function paint(d){
+const adaptiveOwners={auto:"Auto",legacy:"Standardowa automatyka HaierPi",manual:"Ręczne",shadow:"Obserwacja",experiment:"Test aktywny"};
+const adaptiveEventNames={issued:"Wysłano polecenie",confirmed:"Pompa potwierdziła ustawienie",owner:"Zmiana sterowania",learning:"Wynik uczenia",fault:"Problem ze sterowaniem",capacity_response:"Pomiar po zwiększeniu mocy",heater_co_shortfall:"Żądanie grzałki przy niedogrzaniu",heater_reduction:"Propozycja obniżenia mocy",heater_stop_reduction:"Redukcja proponowana przed zatrzymaniem"};''')
+            html = once(html,'[dt(x.at),x.kind,x.owner,x.detail]',
+                        '[dt(x.at),adaptiveEventNames[x.kind]||x.kind,adaptiveOwners[x.owner]||x.owner,x.detail_pl||x.detail]')
+            html = once(html,'[k,...stats(b)]','[adaptiveOwners[k]||k,...stats(b)]')
+            html = html.replace('"Właściciel"','"Sposób sterowania"')
+        return html
+    labels = {
+        "Tryb / zworka (odczyt)": "Odczytany tryb i limit częstotliwości sprężarki (FLimit)",
+        "Propozycja regulatora": "Ustawienie proponowane przez Adaptive",
+        "Stan / ryzyko": "Jak regulator ocenia pracę pompy",
+        "Twi – powrót": "Temperatura wody na powrocie (Twi)",
+        "Two – zasilanie": "Temperatura wody na zasilaniu (Two)",
+        "Trend Twi": "Tempo zmian temperatury powrotu",
+        "Prognoza Twi względem nastawy": "Prognozowana różnica między powrotem a temperaturą zadaną",
+        "Prognoza Two względem nastawy": "Prognozowana różnica między zasilaniem a temperaturą zadaną",
+        "Próg STOP Two (model)": "Szacowana temperatura zasilania przy zatrzymaniu",
+        "Próg START (średnia Twi/Two)": "Szacowana temperatura ponownego startu (średnia powrotu i zasilania)",
+        "Do START / prognoza": "Ile brakuje do ponownego startu",
+        "Prognoza STOP Two": "Przewidywany czas do zatrzymania sprężarki",
+        "Do progu STOP Two": "Ile stopni brakuje do zatrzymania sprężarki",
+        "Sprężarka Fact / Fset": "Częstotliwość sprężarki: rzeczywista (Fact) / zadana (Fset)",
+        "Limit odniesienia / wykorzystanie Fact": "Częstotliwość odniesienia i jej wykorzystanie",
+        "Nastawa minus Two": "Zasilanie względem temperatury zadanej",
+        "Ocena pracy CO": "Co pokazuje bieżący pomiar CO",
+        "Obserwator histerezy CO (tylko odczyt)": "Zaobserwowane temperatury startu i zatrzymania",
+    }
+    for old, new in labels.items():
+        html = html.replace("<span>"+old+"</span>", "<span>"+new+"</span>")
+    html = html.replace('legacy:"Legacy",manual:', 'legacy:"Standardowa automatyka HaierPi",manual:')
+    if "function amLevelLabel(" not in html:
+        html = once(html,'$("am-risk").textContent=({paused:', '$("am-risk").textContent=v.risk_pl||({paused:')
+        html = once(html,'cap?(capLabels[cap.state]||', 'cap?(cap.state_pl||capLabels[cap.state]||')
+        html = once(html,'v.fault||v.reason_pl||v.reason||','v.fault_pl||v.reason_pl||v.reason||')
+        html = once(html,'const amWinterReasons={','const amWinterReasons={restart_settling:"stabilizacja po ponownym uruchomieniu",invalid_restart_checkpoint:"zapis poprzedniej próby nie pozwala jej wznowić",')
+        html = once(html,'function amPaint(a){','''function amLevelLabel(value){
+ const text=String(value||"").trim(), m=/^(quiet|eco|turbo)(.*)$/i.exec(text);
+ if(!m)return text||"—";
+ const mode={quiet:"Cichy (Quiet)",eco:"Eco",turbo:"Turbo"}[m[1].toLowerCase()];
+ const suffix=m[2].trim();
+ if(!suffix||/off/i.test(suffix))return mode+" · limit wyłączony";
+ if(/flimit/i.test(suffix))return mode+" · limit włączony";
+ return text;
+}
+function amPaint(a){''')
+        html = once(html,'v.mode?v.mode+" / FLimit "+(v.relay==="1"?"ON":"OFF"):"—"',
+                    'v.mode&&["0","1"].includes(v.relay)?amLevelLabel(v.mode+(v.relay==="1"?"+FLimit":"")):"—"')
+        html = once(html,'$("am-proposed").textContent=v.proposed||"—";',
+                    '$("am-proposed").textContent=amLevelLabel(v.proposed);')
+        html = once(html,'capNum(cap.deficit_k,1)+" K"',
+                    '''(cap.deficit_k>0?capNum(cap.deficit_k,1)+"°C poniżej zadanej":cap.deficit_k<0?capNum(-cap.deficit_k,1)+"°C powyżej zadanej":"Temperatura zadana osiągnięta")+(Number.isFinite(v.supply_trend)?(Math.abs(v.supply_trend)<0.005?" · stabilna":" · "+(v.supply_trend>0?"rośnie":"spada")+" o "+capNum(Math.abs(v.supply_trend),2)+"°C/min"):"")''')
+    return html
+
 def decision_diagnostics_api(source):
     old='    configure_binary_sensor("Heater", st(\'heater\'), "HaierPi_Heater")'
     if '"HaierPi_AdaptiveDecisionReason"' not in source:
@@ -860,6 +929,18 @@ const responseValue=(v,k)=>typeof v==="number"?v.toFixed(k):"—";
 table("capacity-responses",["Czas pomiaru","Zmiana","Próbka","Fact / Fset (Hz)","Moc (kW)","Two − cel (K)","Zakłócenia od zmiany"],(d.capacity_responses||[]).slice(-60).reverse().map(x=>[dt(x.at),x.before+" → "+x.after,x.stage==="before"?"przed":x.stage,responseValue(x.fact_hz,0)+" / "+responseValue(x.fset_hz,0),responseValue(x.power_kw,3),responseValue(x.two_minus_target_k,1),(x.flags||[]).map(f=>flagNames[f]||f).join(", ")||"—"]));
 const hc=d.heater_counter;
 el("heater-connection").textContent=hc&&hc.connection==="disconnected"?"Grzałka fizycznie odłączona (deklaracja). Pobór grzałki: 0 kW.":"Fizyczne podłączenie: "+(hc&&hc.connection==="connected"?"podłączona":"nieokreślone")+". Pobór grzałki niezmierzony.";''')
+        if name=="_WV_ADAPTIVE_REPORT_HTML" and 'id="heater-auto-watch"' not in html:
+            html=once(html,'<p id="heater-connection"></p>','''<p id="heater-connection"></p>
+<h3>Żądanie grzałki a obniżanie mocy w Auto</h3>
+<p>Dziennik obejmuje pracę CO z aktywnym A4A, gdy niedobór zasilania utrzymuje się przez czas ustawiony dla niedoboru wody, a zasilanie rośnie powoli lub stygnie. Odszranianie przerywa pomiar.</p>
+<p id="heater-auto-summary"></p><div class="scroll"><table id="heater-auto-watch"></table></div>''')
+            html=once(html,'const hc=d.heater_counter;', '''const heaterKinds={heater_co_shortfall:"Utrzymujący się niedobór",heater_reduction:"Propozycja redukcji",heater_stop_reduction:"Propozycja ochrony przed STOP"};
+const heaterEvents=(d.events||[]).filter(e=>Object.prototype.hasOwnProperty.call(heaterKinds,e.kind));
+const heaterCount=kind=>heaterEvents.filter(e=>e.kind===kind).length;
+el("heater-auto-summary").textContent=heaterEvents.length?"W zachowanej historii: okresy niedoboru "+heaterCount("heater_co_shortfall")+", propozycje redukcji "+heaterCount("heater_reduction")+", propozycje ochrony przed STOP "+heaterCount("heater_stop_reduction")+".":"Brak zarejestrowanych obserwacji.";
+table("heater-auto-watch",["Czas","Zdarzenie","Odczyt i propozycja"],heaterEvents.slice().reverse().map(e=>[dt(e.at),heaterKinds[e.kind],e.detail]));
+const hc=d.heater_counter;''')
+        html=adaptive_labels(html, name=="_WV_ADAPTIVE_REPORT_HTML")
         source=once(source,line,name+" = "+repr(html))
     return source
 
