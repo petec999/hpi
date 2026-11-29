@@ -686,6 +686,107 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(self.r.control,"manual")
         self.assertFalse(self.writes)
 
+    def refresh_with_co_off(self):
+        self.refresh()
+        self.r.note("R101",[0]*self.r.SIZES["R101"])
+        self.r.note("R141",[0]*self.r.SIZES["R141"])
+        self.g["statusdict"]["pch"]["value"]="off"
+        self.g["statusdict"]["ch_heating"]["value"]="off"
+
+    def test_switching_co_off_preserves_auto_through_stop_and_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"learning.json"
+            self.r=Runtime(self.g,path)
+            self.refresh()
+            self.r.choose("auto","legacy")
+            with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):
+                for t in range(1030,1391,30):
+                    self.now.return_value=t
+                    self.refresh_with_co_off()
+                    self.r.tick()
+                self.assertEqual(self.r.control,"auto")
+                self.assertIsNone(self.r.fault)
+                self.assertIn("CO wyłączone",self.r.view()["activation_blocker"])
+                self.assertIn("CO wyłączone",self.r.status["reason_pl"])
+                self.assertTrue(self.r.priority())
+                self.assertFalse(self.writes)
+            self.now.return_value+=30
+            self.g["statusdict"]["pch"]["value"]="on"
+            self.g["statusdict"]["ch_heating"]["value"]="on"
+            self.refresh()
+            self.r.tick()
+            self.assertEqual(self.r.control,"auto")
+            self.assertTrue(self.r.view()["ready"])
+            self.assertNotIn("CO wyłączone",self.r.status["reason_pl"])
+            self.r=Runtime(self.g,path)
+            with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):
+                for _ in range(3):
+                    self.now.return_value+=30
+                    self.refresh_with_co_off()
+                    self.r.tick()
+                self.assertTrue(self.r.resume_requested)
+                self.assertFalse(self.writes)
+            self.g["statusdict"]["pch"]["value"]="on"
+            self.g["statusdict"]["ch_heating"]["value"]="on"
+            self.now.return_value+=30
+            self.refresh()
+            self.r.tick()
+            self.assertEqual(self.r.control,"auto")
+            self.assertFalse(self.writes)
+
+    def test_empty_circuit_in_active_co_still_disarms_auto(self):
+        self.r.choose("auto","legacy")
+        with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):
+            for t in range(1030,1241,30):
+                self.now.return_value=t
+                self.refresh()
+                self.r.tick()
+        self.assertEqual(self.r.control,"manual")
+        self.assertEqual(self.r.fault,"telemetry lost; manual hold")
+        self.assertFalse(self.writes)
+
+    def test_confirmed_off_does_not_hide_unconfirmed_command(self):
+        self.r.choose("auto","legacy")
+        self.r.pending=("quiet",False,1090,1000)
+        with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):
+            for t in range(1030,1121,30):
+                self.now.return_value=t
+                self.refresh_with_co_off()
+                self.r.tick()
+        self.assertEqual(self.r.control,"manual")
+        self.assertEqual(self.r.fault,"command readback unavailable")
+        self.assertFalse(self.writes)
+
+    def test_loss_of_frames_after_confirmed_off_still_disarms_auto(self):
+        self.r.choose("auto","legacy")
+        with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):
+            self.refresh_with_co_off()
+            for t in range(1000,1301,30):
+                self.now.return_value=t
+                self.r.tick()
+        self.assertEqual(self.r.control,"manual")
+        self.assertEqual(self.r.fault,"telemetry lost; manual hold")
+        self.assertFalse(self.writes)
+
+    def test_switch_off_during_idle_write_recheck_keeps_auto(self):
+        self.r.choose("auto","legacy")
+        with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value="CH") as valve:
+            self.r.tick()
+            self.now.return_value+=30
+            self.refresh()
+            read=self.r.snapshot
+            def switch_off_before_live_read(frames=None):
+                if frames is None:
+                    self.refresh_with_co_off()
+                    valve.return_value=""
+                return read(frames)
+            with patch.object(self.r,"snapshot",side_effect=switch_off_before_live_read):
+                self.r.tick()
+            self.assertEqual(valve.return_value,"")
+            self.assertEqual(self.r.control,"auto")
+            self.assertIsNone(self.r.fault)
+            self.assertFalse(self.writes)
+
 @unittest.skipUnless(os.environ.get("STABLE_ROOT"),"requires pinned extracted Stable")
 class SourceIntegration(unittest.TestCase):
     def test_combined_patch_and_idempotence(self):
