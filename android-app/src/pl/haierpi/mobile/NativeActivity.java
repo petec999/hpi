@@ -163,6 +163,10 @@ public final class NativeActivity extends Activity {
          .put("two",new JSONObject("{\"start\":{\"offset\":-2.2},\"stop\":{\"offset\":3.8},\"width\":6}"));
         a.put("control","experiment").put("mode","eco").put("relay","0").put("curve",32).put("reason_pl","Przykładowe dane – eksperyment").put("proposed","quiet / OFF").put("hysteresis",h);
         a.put("experiment",new JSONObject("{\"levels\":[\"eco / OFF\",\"quiet / OFF\",\"quiet+FLimit\",\"eco+FLimit\",\"turbo+FLimit\",\"turbo / OFF\"],\"counts\":[3,2,1,0,0,0],\"per_level\":3}"));
+        a.getJSONObject("experiment")
+            .put("windows",new JSONArray("[[],[],[{},{}],[],[],[]]"))
+            .put("continuous",new JSONArray("[{},null,null,null,null,null]"));
+        a.put("capacity_live",new JSONObject().put("state_pl","Modulacja").put("utilization_pct",76).put("deficit_k",0.3));
         return j.put("schema",1).put("values",v).put("controls",c).put("adaptive",a).put("control_ready",false).put("mqtt",true);
     }
     private String controlName(String s){switch(s){case "legacy":return "Legacy";case "manual":return "Ręczne";case "shadow":return "Obserwacja";case "auto":return "Adaptive Auto";case "experiment":return "Eksperyment";default:return s;}}
@@ -225,6 +229,29 @@ public final class NativeActivity extends Activity {
         });
     }
 
+    private void showExperiment(JSONObject experiment){
+        if(experiment==null)return;
+        JSONArray levels=experiment.optJSONArray("levels"),counts=experiment.optJSONArray("counts");
+        if(levels==null||counts==null)return;
+        JSONArray windows=experiment.optJSONArray("windows"),complete=experiment.optJSONArray("continuous");
+        boolean hasWindows=windows!=null&&complete!=null&&windows.length()==levels.length()&&complete.length()==levels.length();
+        int total=0;
+        LinearLayout card=panel();
+        section("Eksperyment · zapisane pomiary");
+        for(int i=0;i<Math.min(levels.length(),counts.length());i++){
+            String label=levels.optString(i).replace("+FLimit"," z FLimit").replace(" / OFF"," bez FLimit");
+            String progress=counts.optInt(i)+" / "+experiment.optInt("per_level",3)+" cykle";
+            if(hasWindows){
+                JSONArray partial=windows.optJSONArray(i);
+                int saved=complete.optJSONObject(i)!=null?6:(partial==null?0:Math.min(6,partial.length()));
+                total+=saved;
+                progress=saved+" / 6 okien · "+progress;
+            }
+            line(card,label,progress);
+        }
+        if(hasWindows)line(card,"Okna po 30 minut",total+" / "+(6*levels.length()));
+        body.addView(card);
+    }
     private String band(JSONObject value){
         if(value.isNull("low"))return "poniżej "+val(value,"high")+" °C";
         if(value.isNull("high"))return "od "+val(value,"low")+" °C";
@@ -325,12 +352,20 @@ public final class NativeActivity extends Activity {
             section("Adaptive / obserwator");LinearLayout p=panel();line(p,"Sterowanie",controlName(val(a,"control")));line(p,"Odczyt trybu",val(a,"mode"));line(p,"FLimit","1".equals(val(a,"relay"))?"ON":"0".equals(val(a,"relay"))?"OFF":"—");
             line(p,"Propozycja",val(a,"proposed"));line(p,"Próg STOP (model)",fmt(a,"stop_target"," °C"));line(p,"Do STOP (model)",fmt(a,"stop_margin"," K"));
             p.addView(txt(val(a,"reason_pl"),14,FG,false));body.addView(p);
+            JSONObject capacity=a.optJSONObject("capacity_live");
+            if(capacity!=null){
+                p=panel();
+                line(p,"Wydolność pompy",val(capacity,"state_pl"));
+                line(p,"Wykorzystanie limitu",fmt(capacity,"utilization_pct"," %"));
+                line(p,"Nastawa minus zasilanie",fmt(capacity,"deficit_k"," K"));
+                body.addView(p);
+            }
+            if(a.optBoolean("auto_resume_pending"))note("Po restarcie HaierPi czeka na świeże pomiary, żeby wznowić Auto.");
             showCurveReport();
+            showExperiment(a.optJSONObject("experiment"));
             JSONObject h=obj(a,"hysteresis");section("Histereza – pomiary");p=panel();line(p,"Cykle w kontekście",val(h,"cycles"));line(p,"Łącznie",val(h,"total"));
             for(String key:new String[]{"twi","two","mean"}){JSONObject s=obj(h,key);p.addView(txt(key.equals("mean")?"Średnia Twi/Two":key.equals("twi")?"Twi – powrót":"Two – zasilanie",14,ACCENT,true));line(p,"START / STOP",fmt(obj(s,"start"),"offset"," K")+" / "+fmt(obj(s,"stop"),"offset"," K"));line(p,"Pasmo",fmt(s,"width"," K"));}
             JSONObject ext=obj(h,"extended");line(p,"Fact przed STOP",fmt(ext,"stop_fact"," Hz"));line(p,"ΔT przed STOP",fmt(ext,"stop_water_delta"," K"));line(p,"Na zewnątrz przed STOP",fmt(ext,"stop_outdoor"," °C"));body.addView(p);
-            JSONObject exp=obj(a,"experiment");JSONArray levels=exp.optJSONArray("levels"),counts=exp.optJSONArray("counts");
-            if(levels!=null&&counts!=null){section("Eksperyment");p=panel();for(int i=0;i<Math.min(levels.length(),counts.length());i++)line(p,levels.optString(i),counts.optInt(i)+" / "+exp.optInt("per_level",3));body.addView(p);}
             note("Progi obserwowane, nie potwierdzone parametry firmware. Zmiany tylko w sterowaniu lub panelu WWW.");
         }else if(tab==2){
             section("Trendy od otwarcia aplikacji");LinearLayout p=panel();p.addView(txt("Temperatury  ·  Two (pomarańczowy) / Twi (niebieski)",15,FG,true));p.addView(new Plot(false),new LinearLayout.LayoutParams(-1,dp(200)));p.addView(txt("Sprężarka · Fact",15,FG,true));p.addView(new Plot(true),new LinearLayout.LayoutParams(-1,dp(160)));body.addView(p);
