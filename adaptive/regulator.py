@@ -439,7 +439,7 @@ class Learning:
             self.logger.info("Adaptive learning observation: %s %s",key,updated)
 
     def save_if_due(self,now):
-        if not self.dirty or self.path is None or (self.last_save is not None and now-self.last_save<self.SAVE_INTERVAL):
+        if not self.dirty or self.path is None or (self.last_save is not None and now < self.last_save + self.SAVE_INTERVAL):
             return
         self.last_save=now
         temp=None

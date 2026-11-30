@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from collections import deque
 
+from adaptive.curve_advisor import CurveAdvisor
+
 DEFAULT={"enabled":False,"source":"ha","energy":"","energy_unit":"kWh",
          "power":"","power_unit":"W","flow_source":"none","flow":"",
          "flow_unit":"m3/h","manual_flow":0.0,"interval":30}
@@ -96,6 +98,8 @@ class EnergyMonitor:
                 self.cfg=validate(json.loads(self.path.read_text()))
         except (OSError,ValueError,TypeError):
             self.error="Nie można odczytać ustawień energii"
+        self.advisor_path = self.path.with_name(".adaptive-curve-advice-v1.json") if self.path else None
+        self.advisor = CurveAdvisor(self.advisor_path, self.measurement_source(self.cfg))
         self.load_cycles()
         self.load_climate()
 
@@ -163,6 +167,9 @@ class EnergyMonitor:
             keep_history=self.same_history_settings(self.cfg, d)
             if self.measurement_source(self.cfg)!=self.measurement_source(d):
                 self.source_changed_at=time.time()
+                self.advisor = CurveAdvisor(self.advisor_path, self.measurement_source(d))
+                self.advisor.dirty = True
+                self.advisor.save_if_due(time.monotonic())
             self.cfg=d
             self.generation+=1
             self.last_poll=self.last=None
@@ -341,6 +348,7 @@ class EnergyMonitor:
                         self.accept(now,state,values,wall) if ended-now<=20 else self.accept(now,None,{},wall)
                         self.record_cycles(session,cycles)
                         self.save_climate(now)
+                        self.advisor.save_if_due(now)
             finally:
                 with self.lock:
                     self.busy=False
@@ -404,6 +412,7 @@ class EnergyMonitor:
         row=(now,group,mode,dt,e,heat,end_wall,band,net_heat,session if stable else None)
         self.rows.append(row)
         self.record_climate(row)
+        self.advisor.observe(prev,state,row)
         if stable and session is not None and group in ("co_run","co_idle"):
             self.add(self.experiment,mode,row)
         while self.rows and self.rows[0][0]<now-86400:
@@ -586,7 +595,7 @@ class EnergyMonitor:
             self.climate_error=type(exc).__name__
 
     def save_climate(self,now):
-        if not self.climate_dirty or self.climate_path is None or (self.climate_saved is not None and now-self.climate_saved<900):
+        if not self.climate_dirty or self.climate_path is None or (self.climate_saved is not None and now < self.climate_saved + 900):
             return
         self.climate_saved=now
         temp=None
@@ -681,6 +690,10 @@ class EnergyMonitor:
         if seconds<60:
             return None
         return {"kw":kwh*3600/seconds,"seconds":seconds}
+
+    def curve_advice(self, curve, owner):
+        with self.lock:
+            return self.advisor.summary(curve, owner, time.time(), self.cfg["enabled"])
 
     def summary(self,now=None):
         now=time.monotonic() if now is None else now

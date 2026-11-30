@@ -1064,6 +1064,7 @@ class Runtime:
             data["experiment_comparison"]=self.experiment_comparison()
             data["diagnostics"]=self.diagnostic_summary()
             data["energy"]=self.energy.summary()
+            data["curve_advice"]=self.energy.curve_advice(self.curve_settings(), self.control)
             data["operation_24h"]=self.operation.summary(time.time())
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
@@ -1736,6 +1737,11 @@ class Runtime:
                     circulation=True if circulation=="ON" else False if circulation=="OFF" else None
                     outdoor=self.fresh_room_sensor("outtemp",time.time())
                     state=(group,mode,sample.supply_temp-sample.return_temp,session,outdoor,sample.target,circulation)
+                    if abs(curve - sample.target) <= .01:
+                        indoor = self.fresh_room_sensor("intemp", time.time())
+                        limit_hz = ExperimentGuard.FREQUENCY_LIMITS.get((sample.mode, sample.relay))
+                        advice = self.energy.advisor.context(self.curve_settings(), outdoor, indoor, sample, self.control, limit_hz)
+                        state += (advice,)
             except Exception:
                 pass
             try:

@@ -35,6 +35,7 @@ The experiment has no calendar deadline. It restores the original combination on
 - **Native threshold estimation:** empirical START near target −2 K (Twi/Two idle proxy); STOP near target +5 K (Two). Estimates require repeated stable observations; defaults remain when evidence is insufficient. Neither is a manufacturer-confirmed threshold. START/STOP ETA is a linear trend approximation shown only with recent stable samples in the matching context.
 - **Last 24 hours:** read-only sampled compressor runtime, starts, CO, DHW, defrost, protection and missing-data coverage over 96 finished UTC quarters. No inference of power or energy. Storage is bounded, separate from the historical CO performance report.
 - **Adaptive report:** `/v2/adaptive-report`, authenticated JSON and CSV, weather/target-matched Auto and Legacy groups, frequency-confirmed running time, continuous-operation KPIs, threshold samples and decision history.
+- **Manual heating curve advice** is available in the Adaptive report under “Propozycje korekty krzywej”. It proposes one 1°C step for a 20°C room target. It uses the exact manual band, fresh room and outdoor readings, signed water-side heat and the configured cumulative electricity meter. It evaluates up to three completed local nights (22:00–07:00) per target and owner, requiring two nights with at least two sampled hours each. Increasing a target also requires evidence of spare compressor frequency and water reaching target. Advice starts with new observations, keeps the saved experiment, and never issues a curve command.
 - **Heater A4A:** read-only status, observed starts/runtime and last 128 transitions. The experimental A04 writer and MQTT controls were retired after unsuccessful field switching. No replacement writer is enabled. Existing core service/protection logic remains intact.
 - **Register Watch:** passive raw frame comparisons, known signals and candidate changes; last 256 events. No additional RS485 traffic or writes. R101 bit 7 selects TANK, not tank heater output. Independent tank-heater command and native DHW hysteresis parameter remain unresolved.
 - **HA:** [dashboard updater](https://github.com/petec999/home-iot-telemetry/tree/main/home_assistant) displays A4A and counters, not a switch.
@@ -44,6 +45,7 @@ The experiment has no calendar deadline. It restores the original combination on
 | File in /opt/haier | Bound / dirty save interval |
 | --- | --- |
 | .adaptive-experiment-v1.json | Original configuration and session start; atomic on selection/completion; no automatic resume |
+| .adaptive-curve-advice-v1.json | 21 days, up to 512 night/band/target/owner records, saved every 15 min when dirty |
 | .adaptive-owner-v1 | Selected owner; atomic on selection |
 | .adaptive-learning-two-v3.json | 1024 contexts, 512 KiB load cap; 30 min |
 | .adaptive-hysteresis-v1.json | 128 cycles; 5 min |

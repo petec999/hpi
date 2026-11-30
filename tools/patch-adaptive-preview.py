@@ -832,7 +832,29 @@ def heater_status_api(source):
         source=once(source,line,"_WV_HTML = "+repr(html))
     return source
 
+def curve_advice_ui(html, report):
+    if not report:
+        if 'href="/v2/adaptive-report#curve-advice"' not in html:
+            html=once(html, '<h3>Krzywa grzewcza</h3>', '<h3>Krzywa grzewcza</h3><a href="/v2/adaptive-report#curve-advice">Propozycje korekty krzywej</a>')
+        return html
+    if 'id="curve-advice"' in html:
+        return html
+    card="""<article id="curve-advice"><h2>Propozycje korekty krzywej</h2>
+<p id="curve-advice-result" role="status"></p><p id="curve-advice-status"></p>
+<div class="scroll"><table id="curve-advice-bands"></table></div>
+<small>Jedna propozycja na raz. Potrzebne są co najmniej dwie zakończone noce z dwiema godzinami pomiarów każda.
+Bilans pochodzi z okresów obserwacji w danym przedziale, w tym z odszraniania. Moc netto jest średnią po stronie wody.</small></article>"""
+    html=once(html, '<article><h2>Historia energetyczna CO</h2>',card+'<article><h2>Historia energetyczna CO</h2>')
+    return once(html,'function paint(d){','''function paint(d){
+const advice=d.curve_advice, suggestion=advice&&advice.proposal;
+const bandLabel=r=>r.low==null?"poniżej "+r.high:r.high==null?"od "+r.low:r.low+" do <"+r.high;
+el("curve-advice-result").textContent=suggestion?bandLabel(suggestion)+" °C na zewnątrz: "+suggestion.target+" → "+suggestion.proposed+" °C. "+suggestion.reason:"Brak propozycji zmiany.";
+el("curve-advice-status").textContent=advice?[advice.status,advice.meter?"Licznik: "+advice.meter:"",advice.flow_estimated?"Moc oszacowana ze stałego przepływu.":"",advice.storage_error?"Problem z zapisem lub odczytem historii: "+advice.storage_error:""].filter(Boolean).join(" "):"Brak odczytu.";
+table("curve-advice-bands",["Na zewnątrz °C","Nastawa °C","Pełne próby nocne","Pomiar h","Pokój °C","Ciepło netto kW","Licznik kWh","Ocena"],(advice?advice.rows:[]).map(r=>[bandLabel(r),num(r.target,1),r.nights,num(r.hours,1),num(r.room,2),num(r.heat_kw,2),num(r.kwh,2),r.reason]));''')
+
+
 def adaptive_labels(html, report):
+    html=curve_advice_ui(html, report)
     if report:
         headings = {
             "Próby ciągłe (oddzielnie od cykli)": "Próby podczas ciągłej pracy sprężarki",
@@ -959,10 +981,11 @@ def experiment_api(source):
 
 def learning_block():
     policy=(ROOT/"adaptive/regulator.py").read_text(encoding="utf-8")
-    energy=(ROOT/"adaptive/energy.py").read_text(encoding="utf-8")
+    advisor=(ROOT/"adaptive/curve_advisor.py").read_text(encoding="utf-8")
+    energy=(ROOT/"adaptive/energy.py").read_text(encoding="utf-8").replace("from adaptive.curve_advisor import", "from _hpi_curve_advisor import")
     runtime=(ROOT/"adaptive/live_runtime.py").read_text(encoding="utf-8").replace("from adaptive.regulator import","from _hpi_adaptive_policy import").replace("from adaptive.energy import","from _hpi_adaptive_energy import")
     block=MARK+"\nimport sys as _am_sys, types as _am_types\n"
-    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_adaptive_energy",energy),("_hpi_adaptive_runtime",runtime)):
+    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_curve_advisor",advisor),("_hpi_adaptive_energy",energy),("_hpi_adaptive_runtime",runtime)):
         block+=f'_am_module = _am_types.ModuleType({name!r})\n_am_sys.modules[{name!r}] = _am_module\nexec(compile({code!r}, {name!r}, "exec"), _am_module.__dict__)\n'
     block+='_am = _am_module.Runtime(globals(), learning_path="/opt/haier/.adaptive-learning-two-v3.json")\n# HOME-IOT ADAPTIVE MODULATION END'
     return block

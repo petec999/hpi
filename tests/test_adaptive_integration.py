@@ -74,6 +74,26 @@ class RuntimeTest(unittest.TestCase):
                     self.assertEqual(observations,[])
             self.assertEqual([e["kind"] for e in observations],["heater_co_shortfall"])
             self.assertEqual(self.writes,[("relay","0")])
+    def test_curve_advisor_receives_live_readback_and_fresh_sensors(self):
+        self.g["config"] = {"SETTINGS": {
+            "heatingcurve": "manual", "hcslope": "1", "hcpshift": "0", "hcamp": "0",
+            "hcman": "39,38,37,36,35,34,33,32,31,30,29,28,27,24"}}
+        with (patch.object(self.r.energy, "settings", return_value={"enabled": True}),
+              patch.object(self.r.energy, "poll") as poll,
+              patch.object(Decoder, "GetPump", return_value="ON", create=True),
+              patch.object(self.r, "fresh_room_sensor", side_effect=lambda key, wall: 20.6 if key == "intemp" else 1)):
+            self.r.tick()
+            state = poll.call_args.args[1]
+            self.assertEqual(state[0], "co_run")
+            self.assertEqual(state[7], (7, 32, "legacy", 20.6, 38, False))
+            # The config still says 32 but the live calculated target changed.
+            self.g["statusdict"]["hcurve"]["value"] = 33
+            self.now.return_value += self.r.PERIOD
+            self.refresh()
+            self.r.tick()
+            self.assertEqual(len(poll.call_args.args[1]), 7)
+        self.assertEqual(self.writes, [])
+
     def test_actual_readback_and_stale_frames(self):
         s,zone,curve,_=self.r.snapshot()
         self.assertEqual((s.target,s.hz,s.mode,s.relay),(32,45,"turbo",True))
@@ -819,6 +839,8 @@ class SourceIntegration(unittest.TestCase):
                 self.assertTrue(any(isinstance(d,ast.Name) and d.id=="login_required" for d in n.decorator_list))
                 self.assertTrue(any(isinstance(d,ast.Call) and isinstance(d.func,ast.Attribute) and d.func.attr=="route" and any(k.arg=="methods" and ast.literal_eval(k.value)==["GET"] for k in d.keywords) for d in n.decorator_list))
             report_html=ast.literal_eval(next(l for l in src.splitlines() if l.startswith("_WV_ADAPTIVE_REPORT_HTML = ")).split("=",1)[1].strip())
+            self.assertEqual(report_html.count('id="curve-advice"'),1)
+            self.assertIn('href="/v2/adaptive-report#curve-advice"',html)
             self.assertIn('id="compare"',report_html)
             self.assertIn('/v2/api/adaptive-report.csv?kind=learning',report_html)
             self.assertIn('id="events"',report_html)
