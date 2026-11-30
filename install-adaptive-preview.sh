@@ -22,31 +22,16 @@ FILES=(
   tools/install-web-ui-v2.py tools/patch-adaptive-preview.py
   tools/patch-core-resources.py tools/patch-serial-charts.py tools/patch-local-auth.py tools/patch-energy.py tools/patch-backup.py tools/haierpi-backup.py tools/install-adaptive-preview.py
 )
+if [[ "$MODE" == "--queue-when-idle" ]]; then
+  FILES+=(tools/queue-adaptive-preview.sh)
+fi
 for path in "${FILES[@]}"; do
   mkdir -p "$STAGE/$(dirname "$path")"
   curl -fLSs --retry 3 "$BASE/$path" -o "$STAGE/$path"
 done
 if [[ "$MODE" == "--queue-when-idle" ]]; then
-  log="/run/haierpi-adaptive-update-${REF:0:12}.log"
-  systemd-run --unit=haierpi-adaptive-update --collect /bin/bash -c '
-    set -euo pipefail
-    umask 077
-    stage=$1
-    cleanup() { rm -rf -- "$stage"; }
-    trap cleanup EXIT
-    exec > "$2" 2>&1
-    python3 -u "$stage/tools/install-adaptive-preview.py" --apply-when-idle
-    /opt/haier/env/bin/python "$stage/tools/haierpi-backup.py" --setup
-  ' haierpi-update "$STAGE" "$log"
-  trap - EXIT  # The queued worker now owns the staged sources.
-  echo "Installer log: $log"
-  for ((i=0; i<20; i++)); do
-    if [[ -s "$log" ]]; then
-      tail -n 4 "$log"
-      break
-    fi
-    sleep 1
-  done
+  log="/run/haierpi-adaptive-request-$REF.log"
+  exec /bin/bash "$STAGE/tools/queue-adaptive-preview.sh" submit "$REF" "$log"
 elif [[ "$MODE" != "--dry-run" ]]; then
   python3 "$STAGE/tools/install-adaptive-preview.py" "$MODE"
   /opt/haier/env/bin/python "$STAGE/tools/haierpi-backup.py" --setup
