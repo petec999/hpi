@@ -1065,6 +1065,7 @@ class Runtime:
             data["diagnostics"]=self.diagnostic_summary()
             data["energy"]=self.energy.summary()
             data["curve_advice"]=self.energy.curve_advice(self.curve_settings(), self.control)
+            data["curve_comparison"]=self.energy.curve_comparison()
             data["operation_24h"]=self.operation.summary(time.time())
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
@@ -1723,8 +1724,19 @@ class Runtime:
                 pass
             self.observe_hysteresis()
             state=None
+            daily=None
             try:
                 if self.energy.settings()["enabled"]:
+                    wall = time.time()
+                    settings = self.curve_settings()
+                    indoor = self.fresh_room_sensor("intemp", wall)
+                    outdoor = self.fresh_room_sensor("outtemp", wall)
+                    def source(name, entity):
+                        kind = str(self.g.get(name, ""))
+                        return kind + (":" + str(self.g.get(entity, "")) if kind.lower() == "ha" else "")
+                    context = [self.control, source("insidetemp", "insidesensor"),
+                               source("outsidetemp", "outsidesensor")]
+                    daily = (settings, context, indoor, outdoor)
                     with self.frames_lock:
                         frames=dict(self.frames)
                     sample,zone,curve,_=self.snapshot(frames)
@@ -1735,12 +1747,10 @@ class Runtime:
                     session=self.experiment_since if self.control=='experiment' and self.experiment_saved and not self.experiment_recovering else None
                     circulation=str(self.g["PyHaier"].GetPump(list(frames["R141"][1]))).strip().upper()
                     circulation=True if circulation=="ON" else False if circulation=="OFF" else None
-                    outdoor=self.fresh_room_sensor("outtemp",time.time())
                     state=(group,mode,sample.supply_temp-sample.return_temp,session,outdoor,sample.target,circulation)
                     if abs(curve - sample.target) <= .01:
-                        indoor = self.fresh_room_sensor("intemp", time.time())
                         limit_hz = ExperimentGuard.FREQUENCY_LIMITS.get((sample.mode, sample.relay))
-                        advice = self.energy.advisor.context(self.curve_settings(), outdoor, indoor, sample, self.control, limit_hz)
+                        advice = self.energy.advisor.context(settings, outdoor, indoor, sample, self.control, limit_hz)
                         state += (advice,)
             except Exception:
                 pass
@@ -1752,7 +1762,7 @@ class Runtime:
                         if context[0]=="experiment" and row["start"]["at"]>=self.experiment_since:
                             mode=context[1]+(" + FLimit" if context[2] else " / FLimit OFF")
                             cycle_rows.append((row["start"]["at"],row["stop"]["at"],mode))
-                self.energy.poll(now,state,cycle_rows,self.experiment_since)
+                self.energy.poll(now,state,cycle_rows,self.experiment_since,daily=daily)
             except Exception:
                 pass
             if self.resume_requested:
@@ -2056,6 +2066,7 @@ class Runtime:
             self.reg.reset()
             # Core scheduled calculation applies new settings with native guards.
             # Do not force a write during defrost/DHW or an unconfirmed transition.
+            self.energy.note_curve(value, time.time())
             self.g["logging"].info("Heating curve settings saved from WWW v2")
 
     def fresh_room_sensor(self,key,wall):

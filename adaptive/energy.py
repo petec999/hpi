@@ -11,6 +11,8 @@ from pathlib import Path
 from collections import deque
 
 from adaptive.curve_advisor import CurveAdvisor
+from adaptive.curve_comparison import CurveComparison
+from adaptive.curve_archive import CurveArchive
 
 DEFAULT={"enabled":False,"source":"ha","energy":"","energy_unit":"kWh",
          "power":"","power_unit":"W","flow_source":"none","flow":"",
@@ -100,8 +102,27 @@ class EnergyMonitor:
             self.error="Nie można odczytać ustawień energii"
         self.advisor_path = self.path.with_name(".adaptive-curve-advice-v1.json") if self.path else None
         self.advisor = CurveAdvisor(self.advisor_path, self.measurement_source(self.cfg))
+        self.comparison_path = self.path.with_name(".adaptive-curve-days-v1.json") if self.path else None
+        self.comparison = CurveComparison(self.comparison_path, self.meter_key(self.cfg))
+        self.archive = CurveArchive(self.g, self.path, self.cfg)
         self.load_cycles()
         self.load_climate()
+
+    @staticmethod
+    def meter_key(cfg):
+        return [cfg["source"], cfg["energy"], cfg["energy_unit"]] if cfg["energy"] else None
+
+    def note_curve(self, curve, wall):
+        with self.lock:
+            if self.cfg["enabled"] and self.comparison.note(curve, wall):
+                self.comparison.save(time.monotonic(), force=True)
+
+    def curve_comparison(self):
+        with self.lock:
+            wall = time.time()
+            report = self.comparison.report(wall, self.cfg["enabled"])
+            return self.archive.enrich(report, self.comparison.revisions, self.comparison.days,
+                                       datetime.fromtimestamp(wall).date())
 
     def mqtt_topics(self,cfg):
         return {cfg[k] for k in FIELDS if cfg["enabled"] and cfg[k] and
@@ -170,6 +191,12 @@ class EnergyMonitor:
                 self.advisor = CurveAdvisor(self.advisor_path, self.measurement_source(d))
                 self.advisor.dirty = True
                 self.advisor.save_if_due(time.monotonic())
+            if self.meter_key(self.cfg) != self.meter_key(d):
+                self.comparison = CurveComparison(self.comparison_path, self.meter_key(d))
+                self.comparison.dirty = True
+                self.comparison.save(time.monotonic(), force=True)
+                self.archive = CurveArchive(self.g, self.path, d)
+            self.comparison.previous = None
             self.cfg=d
             self.generation+=1
             self.last_poll=self.last=None
@@ -326,7 +353,7 @@ class EnergyMonitor:
             with self.lock:
                 self.busy=False
 
-    def poll(self,now,state,cycles=(),session=None):
+    def poll(self,now,state,cycles=(),session=None,daily=None):
         self.sync_mqtt()
         with self.lock:
             if not self.cfg["enabled"] or self.busy or (self.last_poll is not None and now-self.last_poll<self.cfg["interval"]):
@@ -336,6 +363,7 @@ class EnergyMonitor:
             cfg=dict(self.cfg)
             generation=self.generation
             wall=time.time()
+            archive=self.archive
         def run():
             try:
                 values,failures=self.read_values(cfg)
@@ -346,9 +374,13 @@ class EnergyMonitor:
                         self.current_at=ended
                         self.error=("Brak świeżych danych: "+", ".join(failures)) if failures else None
                         self.accept(now,state,values,wall) if ended-now<=20 else self.accept(now,None,{},wall)
+                        if daily:
+                            self.comparison.observe(now, wall, self.current.get("energy"), daily, cfg["interval"] + 35)
                         self.record_cycles(session,cycles)
                         self.save_climate(now)
                         self.advisor.save_if_due(now)
+                if daily and self.path:
+                    archive.schedule(now, wall, daily[1])
             finally:
                 with self.lock:
                     self.busy=False
@@ -693,7 +725,7 @@ class EnergyMonitor:
 
     def curve_advice(self, curve, owner):
         with self.lock:
-            return self.advisor.summary(curve, owner, time.time(), self.cfg["enabled"])
+            return self.advisor.summary(curve, owner, time.time(), self.cfg["enabled"], self.archive.prior)
 
     def summary(self,now=None):
         now=time.monotonic() if now is None else now

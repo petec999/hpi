@@ -832,6 +832,77 @@ def heater_status_api(source):
         source=once(source,line,"_WV_HTML = "+repr(html))
     return source
 
+def curve_comparison_ui(html, report):
+    if not report or 'id="curve-comparison"' in html:
+        return html
+    card = """<section id="curve-comparison"><h3>Krzywa przed i po</h3>
+<p id="cc-status" role="status"></p><p><label for="cc-change">Zmiana krzywej</label>
+<select id="cc-change"></select></p><p id="cc-result"></p>
+<div class="scroll"><table id="cc-pairs"></table></div>
+<details><summary>Pomiary dobowe i zasady porównania</summary><p id="cc-history"></p>
+<div class="scroll"><table id="cc-days"></table></div>
+<small>Doba od północy do północy. Porównanie obejmuje cały licznik pompy, również postój i odszranianie.
+Dzień zmiany pomijamy. Para wymaga różnicy średniej temperatury zewnętrznej do 1°C, minimum i maksimum do 2°C,
+co najmniej 2 godzin w zmienionych przedziałach i różnicy czasu w nich do 3 godzin.
+Pomiary bieżące wymagają co najmniej 98% pokrycia. Stan licznika o północy i moment przekroczenia 20°C są interpolowane między bliskimi odczytami. Brakujących minut nie zaliczamy do komfortu.
+Zakres z HA opiera się na zarejestrowanych minimach i maksimach godzinowych; luki wewnątrz godzin mogą być niewidoczne.
+Dobór z archiwum potwierdza zaobserwowaną nastawę w danym przedziale. Cała dawna tabela i tryb sterowania mogą być nieznane.
+Archiwum przy dokładnie tej nastawie ma łącznie wagę połowy nowej nocy. Doradca nadal wymaga dwóch nowych nocy.</small></details></section>"""
+    anchor = '</small></article><article><h2>Historia energetyczna CO</h2>'
+    html = once(html, anchor, '</small>' + card + '</article><article><h2>Historia energetyczna CO</h2>')
+    marker = 'function paint(d){'
+    script = """function comparisonView(report, advice) {
+ if(!report) return;
+ const selector=el("cc-change"), prev=selector.value, changes=report.changes||[];
+ const label=b=>b.low==null?"poniżej "+b.high:b.high==null?"od "+b.low:b.low+" do <"+b.high;
+ const f=(v,n=1)=>v==null?"—":Number(v).toFixed(n).replace(".",",");
+ const signed=(v,n=1)=>(v>0?"+":"")+f(v,n);
+ const cold=r=>r.cold_low!=null?(r.cold_low===r.cold_high?f(r.cold_low,0):f(r.cold_low,0)+"–"+f(r.cold_high,0)):f(r.cold_min);
+ const txt=b=>b.map(e=>label(e)+"°C: "+f(e.old,1)+" → "+f(e.new,1)+"°C").join(", ");
+ selector.replaceChildren();
+ changes.forEach(c=>selector.add(new Option(c.date+" · "+txt(c.edits),String(c.at))));
+ if(changes.some(c=>String(c.at)===prev)) selector.value=prev;
+ selector.parentElement.hidden=!changes.length;
+ const pairTable=el("cc-pairs");
+ function display(){
+  const c=changes.find(x=>String(x.at)===selector.value);
+  el("cc-result").textContent=""; pairTable.replaceChildren(); pairTable.hidden=true;
+  if(!c) return;
+  const matched=c.pairs||[], ref=c.references||[], av=c.averages, list=[];
+  if(matched.length){
+   el("cc-result").textContent="Średnio na dobę ("+matched.length+" par): "+f(av.before.kwh,2)+" → "+f(av.after.kwh,2)+" kWh ("+signed(av.after.kwh-av.before.kwh,2)+"). Sypialnia poniżej 20°C: "+f(av.before.cold_min)+" → "+f(av.after.cold_min)+" min ("+signed(av.after.cold_min-av.before.cold_min)+").";
+  }else if(ref.length){
+   const avg=(side,key)=>ref.reduce((sum,p)=>sum+p[side][key],0)/ref.length;
+   const a=avg("before","kwh"),b=avg("after","kwh");
+   el("cc-result").textContent="Odniesienie historyczne ("+ref.length+" par): "+f(a,2)+" → "+f(b,2)+" kWh/d ("+signed(b-a,2)+"). Sypialnia poniżej 20°C: wcześniej "+f(avg("before","cold_low"))+"–"+f(avg("before","cold_high"))+" min/d, po zmianie "+f(avg("after","cold_min"))+" min/d.";
+  }else{el("cc-result").textContent="Czekam na pełne doby przy podobnej pogodzie."; }
+  const vals=(r)=>[r.date,f(r.outside),f(r.kwh,2),cold(r),r.missing_min==null?"—":f(r.missing_min)];
+  matched.forEach(p=>list.push(["Przed",...vals(p.before)],["Po",...vals(p.after)]));
+  const usedAfter=new Set(matched.map(p=>p.after.date));
+  ref.filter(p=>!usedAfter.has(p.after.date)).forEach(p=>list.push(["Odniesienie HA",...vals(p.before)],["Po",...vals(p.after)]));
+  if(list.length){pairTable.hidden=false;table("cc-pairs",["Pomiar","Data","Zew. °C","Zamel kWh/d","Sypialnia <20°C, min","Luka, min"],list);}
+ }
+ selector.onchange=display;display();
+ el("cc-status").textContent=(!report.enabled?"Włącz pomiar z licznika kWh.":!report.manual?"Oczekiwanie na ręczną krzywą.":!changes.length?"Zbieram dane przed pierwszą zaobserwowaną zmianą krzywej.":"Licznik: "+report.meter)+
+  (report.error?" Problem z zapisem pomiarów: "+report.error:"");
+ el("cc-history").textContent=report.history_status||"";
+ table("cc-days",["Data","Źródło","Zew. °C","Zamel kWh/d","Sypialnia <20°C, min","Luka, min"],(report.days||[]).map(r=>[r.date,r.source||"HaierPi",f(r.outside),f(r.kwh,2),cold(r),r.missing_min==null?"—":f(r.missing_min)]));
+ const hist=report.history_points||[];
+ if(hist.length && advice){
+  const rows=(advice.rows||[]).map(r=>Object.assign({},r));
+  hist.forEach(h=>{if(!rows.some(r=>r.band===h.band)) rows.push({band:h.band,low:h.low,high:h.high,nights:0,reason:"Trwa zbieranie nowych nocy."});});
+  rows.sort((a,b)=>a.band-b.band);
+  table("curve-advice-bands",["Na zewnątrz °C","Nastawa °C","Nowe noce","Pomiar h","Pokój °C","Ciepło netto kW","Licznik kWh","Archiwum: nastawa → sypialnia","Ocena"],rows.map(r=>[label(r),f(r.target),r.nights,f(r.hours),f(r.room),f(r.heat_kw),f(r.kwh,2),hist.filter(h=>h.band===r.band).map(h=>f(h.target,1)+" → "+f(h.room,2)+"°C ("+h.hours+" h)").join(", ")||"—",r.reason]));
+ }
+}
+"""
+    # The existing advice paint populates its table first. Add the archive cells afterwards.
+    hook='table("curve-advice-bands",'
+    pos=html.index(hook,html.index(marker))
+    end=html.index('));',pos)+3
+    return once(html[:end]+'\ncomparisonView(d.curve_comparison,advice);'+html[end:],marker,script+marker)
+
+
 def curve_advice_ui(html, report):
     if not report:
         if 'href="/v2/adaptive-report#curve-advice"' not in html:
@@ -854,7 +925,7 @@ table("curve-advice-bands",["Na zewnątrz °C","Nastawa °C","Pełne próby nocn
 
 
 def adaptive_labels(html, report):
-    html=curve_advice_ui(html, report)
+    html=curve_comparison_ui(curve_advice_ui(html, report), report)
     if report:
         headings = {
             "Próby ciągłe (oddzielnie od cykli)": "Próby podczas ciągłej pracy sprężarki",
@@ -983,9 +1054,12 @@ def learning_block():
     policy=(ROOT/"adaptive/regulator.py").read_text(encoding="utf-8")
     advisor=(ROOT/"adaptive/curve_advisor.py").read_text(encoding="utf-8")
     energy=(ROOT/"adaptive/energy.py").read_text(encoding="utf-8").replace("from adaptive.curve_advisor import", "from _hpi_curve_advisor import")
+    comparison=(ROOT/"adaptive/curve_comparison.py").read_text(encoding="utf-8").replace("from adaptive.curve_advisor import", "from _hpi_curve_advisor import")
+    archive=(ROOT/"adaptive/curve_archive.py").read_text(encoding="utf-8").replace("from adaptive.curve_advisor import", "from _hpi_curve_advisor import")
+    energy=energy.replace("from adaptive.curve_comparison import", "from _hpi_curve_comparison import").replace("from adaptive.curve_archive import", "from _hpi_curve_archive import")
     runtime=(ROOT/"adaptive/live_runtime.py").read_text(encoding="utf-8").replace("from adaptive.regulator import","from _hpi_adaptive_policy import").replace("from adaptive.energy import","from _hpi_adaptive_energy import")
     block=MARK+"\nimport sys as _am_sys, types as _am_types\n"
-    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_curve_advisor",advisor),("_hpi_adaptive_energy",energy),("_hpi_adaptive_runtime",runtime)):
+    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_curve_advisor",advisor),("_hpi_curve_comparison",comparison),("_hpi_curve_archive",archive),("_hpi_adaptive_energy",energy),("_hpi_adaptive_runtime",runtime)):
         block+=f'_am_module = _am_types.ModuleType({name!r})\n_am_sys.modules[{name!r}] = _am_module\nexec(compile({code!r}, {name!r}, "exec"), _am_module.__dict__)\n'
     block+='_am = _am_module.Runtime(globals(), learning_path="/opt/haier/.adaptive-learning-two-v3.json")\n# HOME-IOT ADAPTIVE MODULATION END'
     return block

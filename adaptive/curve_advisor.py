@@ -193,7 +193,7 @@ class CurveAdvisor:
                 and abs(a.room_start - b.room_start) <= .4 and abs(a.room_end - b.room_end) <= .4
                 and abs((a.heat_kwh/a.seconds)/(b.heat_kwh/b.seconds) - 1) <= .15)
 
-    def summary(self, curve, owner, wall, enabled):
+    def summary(self, curve, owner, wall, enabled, prior=None):
         result = dict(goal=ROOM_GOAL, meter=self.source.get("energy"), rows=[], proposal=None,
                       flow_estimated=self.source.get("flow_source") == "manual", storage_error=self.error)
         if not enabled or not result["meter"] or self.source.get("flow_source") == "none":
@@ -215,6 +215,19 @@ class CurveAdvisor:
             # Three most recent comparable nights limit the influence of older building conditions.
             recent = eligible[-3:]
             delta, reason = self.assessment(recent)
+            # A saved native night spans two local calendar dates. Do not reuse
+            # its hourly statistics as additional historical evidence.
+            exclude = set()
+            if delta and prior:
+                for key, _ in current:
+                    day = datetime.strptime(key[0], "%Y-%m-%d").date()
+                    exclude.update((key[0], (day+timedelta(days=1)).isoformat()))
+            history_room = prior(idx, target, exclude) if delta and prior else None
+            if delta and history_room:
+                weight = history_room["weight"]
+                combined = (sum(n.room for n in recent) + weight * history_room["room"]) / (len(recent) + weight)
+                if (delta < 0 and combined < ROOM_GOAL + .4) or (delta > 0 and combined > ROOM_GOAL - .3):
+                    delta, reason = 0, "Starsze pomiary osłabiają wynik. Potrzebna kolejna zgodna noc."
             if recent and wall - recent[-1].last > 7 * 86400:
                 delta, reason = 0, "Potrzebne nowsze obserwacje."
             candidate = target + delta

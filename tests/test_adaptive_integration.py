@@ -83,6 +83,8 @@ class RuntimeTest(unittest.TestCase):
               patch.object(Decoder, "GetPump", return_value="ON", create=True),
               patch.object(self.r, "fresh_room_sensor", side_effect=lambda key, wall: 20.6 if key == "intemp" else 1)):
             self.r.tick()
+            daily = poll.call_args.kwargs["daily"]
+            self.assertEqual((daily[0]["points"][7],daily[2],daily[3]),(32,20.6,1))
             state = poll.call_args.args[1]
             self.assertEqual(state[0], "co_run")
             self.assertEqual(state[7], (7, 32, "legacy", 20.6, 38, False))
@@ -93,6 +95,15 @@ class RuntimeTest(unittest.TestCase):
             self.r.tick()
             self.assertEqual(len(poll.call_args.args[1]), 7)
         self.assertEqual(self.writes, [])
+
+    def test_report_still_samples_bedroom_weather_when_compressor_frames_are_absent(self):
+        with (patch.object(self.r.energy, "settings", return_value={"enabled": True}),
+              patch.object(self.r.energy, "poll") as poll,
+              patch.object(self.r, "snapshot", side_effect=ValueError("CO idle")),
+              patch.object(self.r, "fresh_room_sensor", side_effect=lambda key, wall: 19.7 if key=="intemp" else -3)):
+            self.r.tick()
+        self.assertIsNone(poll.call_args.args[1])
+        self.assertEqual(poll.call_args.kwargs["daily"][2:], (19.7,-3))
 
     def test_actual_readback_and_stale_frames(self):
         s,zone,curve,_=self.r.snapshot()
@@ -840,6 +851,7 @@ class SourceIntegration(unittest.TestCase):
                 self.assertTrue(any(isinstance(d,ast.Call) and isinstance(d.func,ast.Attribute) and d.func.attr=="route" and any(k.arg=="methods" and ast.literal_eval(k.value)==["GET"] for k in d.keywords) for d in n.decorator_list))
             report_html=ast.literal_eval(next(l for l in src.splitlines() if l.startswith("_WV_ADAPTIVE_REPORT_HTML = ")).split("=",1)[1].strip())
             self.assertEqual(report_html.count('id="curve-advice"'),1)
+            self.assertEqual(report_html.count('id="curve-comparison"'),1)
             self.assertIn('href="/v2/adaptive-report#curve-advice"',html)
             self.assertIn('id="compare"',report_html)
             self.assertIn('/v2/api/adaptive-report.csv?kind=learning',report_html)

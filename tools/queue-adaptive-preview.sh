@@ -13,8 +13,20 @@ log=${3:?missing request log}
 if [[ "$mode" == "submit" ]]; then
   trap 'rm -rf -- "$stage"' EXIT
   request="haierpi-adaptive-request-$ref.service"
+  # Record earlier requests while other new submitters wait. Older request units
+  # use Type=simple, so systemd After= alone would not wait for their completion.
+  exec 9>"$(dirname -- "$log")/haierpi-adaptive-submit.lock"
+  flock -x 9
+  units=$(LC_ALL=C systemctl list-units --plain --no-legend --no-pager --full \
+      --state=activating,active,reloading,deactivating 'haierpi-adaptive-request-*.service')
+  earlier=()
+  while read -r name _; do
+    if [[ "$name" != "$request" && "$name" =~ ^haierpi-adaptive-request-[0-9a-f]{40}\.service$ ]]; then
+      earlier+=("$name")
+    fi
+  done <<< "$units"
   if result=$(LC_ALL=C systemd-run --unit="$request" --collect \
-      /bin/bash "$stage/tools/queue-adaptive-preview.sh" wait "$ref" "$log" 2>&1); then
+      /bin/bash "$stage/tools/queue-adaptive-preview.sh" wait "$ref" "$log" "${earlier[@]}" 2>&1); then
     trap - EXIT  # The request now owns the staged sources.
     echo "Przyjęto aktualizację. Możesz zamknąć terminal."
   elif [[ "$result" == *"Unit $request already exists"* ]] &&
@@ -42,6 +54,22 @@ trap 'if [[ ! -e "$stage/.worker-started" ]]; then rm -rf -- "$stage"; fi' EXIT
 : > "$log"
 exec >> "$log" 2>&1
 echo "Przyjęto wersję $ref."
+shift 3
+for earlier in "$@"; do
+  echo "Oczekuję na wcześniej przyjęte zadanie $earlier."
+  while true; do
+    state=$(systemctl show -p ActiveState --value "$earlier") || {
+      # Some systemd versions return a nonzero status for an already collected unit.
+      if [[ "$(systemctl show -p LoadState --value "$earlier" || true)" == "not-found" ]]; then break; fi
+      exit 1
+    }
+    case "$state" in
+      inactive|failed) break ;;
+      activating|active|reloading|deactivating) sleep 15 ;;
+      *) echo "Nieznany stan wcześniejszej aktualizacji: $state" >&2; exit 1 ;;
+    esac
+  done
+done
 waiting=false
 while true; do
   # Claim the same unit name as older installers. Checking is-active first would race.

@@ -79,9 +79,19 @@ fi
         self.assertIn("install failed", self.log.read_text())
         self.assertNotIn("Zakończono", self.log.read_text())
 
+    def test_new_release_waits_for_previously_accepted_request(self):
+        older = "haierpi-adaptive-request-" + "a"*40 + ".service"
+        self.command("systemctl", 'if [[ ! -e "$TEMP_ROOT/checked" ]]; then touch "$TEMP_ROOT/checked"; echo active; else echo inactive; fi')
+        self.command("systemd-run", 'exit 0')
+        result = subprocess.run(["bash", self.script, "wait", REF, self.log, older],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines()[1], "sleep 15")
+        self.assertEqual(self.calls.read_text().count("systemd-run "), 1)
+
     def test_duplicate_submission_keeps_first_request(self):
         self.command("systemd-run", f'echo "Failed to start transient service unit: Unit {REQUEST} already exists." >&2; exit 1')
-        self.command("systemctl", f'[[ "$*" == "is-active --quiet {REQUEST}" ]]')
+        self.command("systemctl", f'[[ "$1" == "list-units" || "$*" == "is-active --quiet {REQUEST}" ]]')
         result = subprocess.run(["bash", self.script, "submit", REF, self.log],
                                 env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
