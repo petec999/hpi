@@ -27,7 +27,11 @@ public final class NativeActivity extends Activity {
     private LinearLayout body,nav;
     private TextView status,heading;
     private ScrollView scroll;
-    private JSONObject data;
+    private static final String REPORT_PATH="/v2/api/adaptive-report";
+    private JSONObject data, advice, comparison;
+    private boolean reportBusy;
+    private String reportStatus="";
+    private long reportReadAt;
     private String origin,problem="",message="";
     private boolean demo,active,busy,writing,confirming;
     private int tab,epoch,demoStep;
@@ -48,7 +52,7 @@ public final class NativeActivity extends Activity {
         body=column();body.setPadding(dp(12),0,dp(12),dp(12));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         nav=row();nav.setPadding(dp(4),dp(4),dp(4),dp(6));root.addView(nav);
         for(int i=0;i<TABS.length;i++){final int k=i;Button btt=button(TABS[i]);btt.setTextSize(11);btt.setPadding(0,0,0,0);
-            btt.setOnClickListener(v->{tab=k;scroll.scrollTo(0,0);render();});nav.addView(btt,new LinearLayout.LayoutParams(0,dp(50),1));}
+            btt.setOnClickListener(v->{tab=k;scroll.scrollTo(0,0);render();if(k==1 && (reportReadAt==0 || SystemClock.elapsedRealtime()-reportReadAt>300000)) loadReport();});nav.addView(btt,new LinearLayout.LayoutParams(0,dp(50),1));}
         setContentView(root);render();
     }
     @Override protected void onResume(){super.onResume();active=true;ui.removeCallbacks(ticker);ticker.run();}
@@ -70,7 +74,7 @@ public final class NativeActivity extends Activity {
     private String fmt(JSONObject o,String k,String unit){double n=o==null?Double.NaN:o.optDouble(k,Double.NaN);return Double.isFinite(n)?String.format(Locale.forLanguageTag("pl-PL"),"%.1f",n)+unit:"—";}
     private boolean fresh(){return data!=null&&SystemClock.elapsedRealtime()-observed<=FRESH_MS;}
     private JSONObject current(){return fresh()?data:new JSONObject();}
-    private void reset(){epoch++;data=null;observed=0;history.clear();lastHistory=0;problem="";message="";demoStep=0;}
+    private void reset(){epoch++;advice=null;comparison=null;reportReadAt=0;reportStatus="";reportBusy=false;data=null;observed=0;history.clear();lastHistory=0;problem="";message="";demoStep=0;}
     private void setDemo(boolean value){demo=value;prefs.edit().putBoolean("demo",demo).apply();reset();render();refresh();}
     private void settings(){
         if(writing||confirming)return;
@@ -110,7 +114,7 @@ public final class NativeActivity extends Activity {
     private Reply request(String base,String path,JSONObject post,String csrf) throws Exception {
         URL url=new URL(base+path);
         HttpURLConnection c=(HttpURLConnection)url.openConnection(Proxy.NO_PROXY);
-        c.setInstanceFollowRedirects(false);c.setConnectTimeout(6000);c.setReadTimeout(6000);c.setUseCaches(false);
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(6000);c.setReadTimeout(REPORT_PATH.equals(path)?12000:6000);c.setUseCaches(false);
         c.setRequestProperty("Accept",post!=null||path.contains("/api/")?"application/json":"text/html");
         String cookie=CookieManager.getInstance().getCookie(url.toString());if(cookie!=null&&!cookie.isEmpty())c.setRequestProperty("Cookie",cookie);
         try{
@@ -122,7 +126,7 @@ public final class NativeActivity extends Activity {
             int code=c.getResponseCode();
             for(Map.Entry<String,List<String>> h:c.getHeaderFields().entrySet())if("set-cookie".equalsIgnoreCase(h.getKey()))for(String x:h.getValue())CookieManager.getInstance().setCookie(url.toString(),x);
             InputStream stream=code>=400?c.getErrorStream():c.getInputStream();
-            return new Reply(code,stream==null?"":read(stream,1024*1024));
+            return new Reply(code,stream==null?"":read(stream,REPORT_PATH.equals(path)?8*1024*1024:1024*1024));
         }finally{c.disconnect();}
     }
     private JSONObject fetchState(String base) throws Exception{
@@ -162,6 +166,139 @@ public final class NativeActivity extends Activity {
         return j.put("schema",1).put("values",v).put("controls",c).put("adaptive",a).put("control_ready",false).put("mqtt",true);
     }
     private String controlName(String s){switch(s){case "legacy":return "Legacy";case "manual":return "Ręczne";case "shadow":return "Obserwacja";case "auto":return "Adaptive Auto";case "experiment":return "Eksperyment";default:return s;}}
+    private String combinedMode(JSONObject adaptive,JSONObject controls){
+        String mode=adaptive.optString("mode","");
+        if(mode.isEmpty())mode=controls.optString("mode","");
+        if(!Arrays.asList("quiet","eco","turbo").contains(mode))return "—";
+        String name=mode.substring(0,1).toUpperCase(Locale.ROOT)+mode.substring(1);
+        String relay=val(adaptive,"relay");
+        if("1".equals(relay))return name+" z FLimit";
+        if("0".equals(relay))return name+" bez FLimit";
+        return name+" · FLimit nieznany";
+    }
+
+    private void loadReport(){
+        if(reportBusy||(!demo&&origin==null))return;
+        if(demo){
+            try{
+                advice=new JSONObject("{'status':'Przykładowa propozycja','proposal':{'low':-5,'high':0,'target':36,'proposed':35,'heat_kw':4.3,'room':20.6,'kwh':12.4,'nights':3,'reason':'W trzech przykładowych nocach utrzymywała się nadwyżka temperatury.'}}");
+                comparison=new JSONObject("{'enabled':true,'manual':true,'changes':[{'date':'DEMO','edits':[{'low':-5,'high':0,'old':37,'new':36}],'pairs':[{'before':{'date':'Doba A','kwh':24,'outside':-2,'cold_min':6},'after':{'date':'Doba B','kwh':22,'outside':-2.4,'cold_min':8}}],'averages':{'before':{'kwh':24,'cold_min':6},'after':{'kwh':22,'cold_min':8}}}],'days':[]}");
+                reportReadAt=SystemClock.elapsedRealtime();
+                reportStatus="Dane demonstracyjne";
+            }catch(JSONException ex){reportStatus="Błąd danych demonstracyjnych";}
+            render();
+            return;
+        }
+        final int generation=epoch;
+        final String base=origin;
+        reportBusy=true;
+        render();
+        io.execute(()->{
+            JSONObject result=null;
+            String feedback;
+            try{
+                Reply reply=request(base,REPORT_PATH,null,null);
+                if(reply.code/100==3||reply.code==401||reply.code==403)throw new IOException("Zaloguj się w panelu WWW i odśwież raport.");
+                if(reply.code==404)throw new IOException("Ta wersja HaierPi nie udostępnia raportu.");
+                if(reply.code!=200)throw new IOException("Odczyt raportu: HTTP "+reply.code);
+                result=new JSONObject(reply.body);
+                if(!result.has("curve_comparison")&&!result.has("curve_advice"))
+                    throw new IOException("Serwer nie udostępnia jeszcze raportu krzywej. Sprawdź aktualizację HaierPi.");
+                feedback="Odczyt z HaierPi · "+java.text.DateFormat.getTimeInstance().format(new Date());
+            }catch(Exception ex){
+                result=null;
+                feedback=ex instanceof JSONException?"Sprawdź logowanie w panelu WWW.":ex.getLocalizedMessage();
+                if(feedback==null)feedback="Nie udało się pobrać raportu.";
+            }
+            final JSONObject nextAdvice=result==null?null:result.optJSONObject("curve_advice");
+            final JSONObject nextComparison=result==null?null:result.optJSONObject("curve_comparison");
+            final String nextStatus=feedback;
+            ui.post(()->{
+                if(generation!=epoch||isDestroyed()||isFinishing())return;
+                reportBusy=false;
+                advice=nextAdvice;
+                comparison=nextComparison;
+                reportStatus=nextStatus;
+                reportReadAt=SystemClock.elapsedRealtime();
+                if(active)render();
+            });
+        });
+    }
+
+    private String band(JSONObject value){
+        if(value.isNull("low"))return "poniżej "+val(value,"high")+" °C";
+        if(value.isNull("high"))return "od "+val(value,"low")+" °C";
+        return "od "+val(value,"low")+" do <"+val(value,"high")+" °C";
+    }
+    private void showDay(LinearLayout card,String label,JSONObject day){
+        if(day==null)return;
+        card.addView(txt(label+" · "+val(day,"date"),15,ACCENT,true));
+        line(card,"Na zewnątrz · średnia",fmt(day,"outside"," °C"));
+        line(card,"Zamel",fmt(day,"kwh"," kWh"));
+        boolean archive=!day.isNull("cold_low")&&!day.isNull("cold_high");
+        String cold=archive ? val(day,"cold_low")+"–"+val(day,"cold_high")+" min" : fmt(day,"cold_min"," min");
+        line(card,archive?"Sypialnia <20°C · zakres HA":"Sypialnia <20°C",cold);
+        if(!day.isNull("missing_min"))line(card,"Luka pomiarowa",fmt(day,"missing_min"," min"));
+    }
+    private void showCurveReport(){
+        section("Doradca krzywej");
+        if(!reportStatus.isEmpty())note(reportStatus);
+        if(advice!=null){
+            LinearLayout card=panel();
+            JSONObject proposal=advice.optJSONObject("proposal");
+            card.addView(txt(proposal==null?"Brak propozycji korekty":band(proposal)+" na zewnątrz",16,FG,true));
+            if(proposal!=null){
+                line(card,"Temperatura zasilania",fmt(proposal,"target","")+" → "+fmt(proposal,"proposed"," °C"));
+                line(card,"Pełne noce",val(proposal,"nights"));
+                line(card,"Średnia w sypialni",fmt(proposal,"room"," °C"));
+                line(card,advice.optBoolean("flow_estimated")?"Moc netto · szacunek":"Moc cieplna netto",fmt(proposal,"heat_kw"," kW"));
+                line(card,"Zamel w okresach obserwacji",fmt(proposal,"kwh"," kWh"));
+                card.addView(txt(val(proposal,"reason"),14,FG,false));
+            }
+            card.addView(txt(val(advice,"status"),13,MUTED,false));
+            body.addView(card);
+        }
+        section("Krzywa przed i po");
+        if(comparison!=null){
+            JSONArray changes=comparison.optJSONArray("changes");
+            JSONObject change=changes==null?null:changes.optJSONObject(0);
+            if(!comparison.optBoolean("enabled"))note("Pomiar wymaga aktywnego licznika energii.");
+            if(!comparison.isNull("error"))note(val(comparison,"error"));
+            if(change==null)note(comparison.optBoolean("manual")?"Zbieranie danych przed pierwszą zmianą krzywej.":"Oczekiwanie na ręczną krzywą.");
+            else{
+                LinearLayout card=panel();
+                card.addView(txt("Ostatnia zmiana · "+val(change,"date"),16,FG,true));
+                JSONArray edits=change.optJSONArray("edits");
+                for(int i=0;edits!=null&&i<edits.length();i++){
+                    JSONObject edit=edits.optJSONObject(i);
+                    if(edit!=null)line(card,band(edit),fmt(edit,"old","")+" → "+fmt(edit,"new"," °C"));
+                }
+                JSONArray pairs=change.optJSONArray("pairs"), refs=change.optJSONArray("references");
+                if(pairs!=null&&pairs.length()>0){
+                    JSONObject avg=obj(change,"averages"),before=obj(avg,"before"),after=obj(avg,"after");
+                    line(card,"Pary dób o podobnej pogodzie",String.valueOf(pairs.length()));
+                    line(card,"Zamel · przed → po",fmt(before,"kwh","")+" → "+fmt(after,"kwh"," kWh/d"));
+                    line(card,"Sypialnia <20°C · przed → po",fmt(before,"cold_min","")+" → "+fmt(after,"cold_min"," min/d"));
+                    JSONObject pair=pairs.optJSONObject(0);
+                    if(pair!=null){showDay(card,"Przed",pair.optJSONObject("before"));showDay(card,"Po",pair.optJSONObject("after"));}
+                }else if(refs!=null&&refs.optJSONObject(0)!=null){
+                    JSONObject pair=refs.optJSONObject(0);
+                    showDay(card,"Odniesienie historyczne HA",pair.optJSONObject("before"));
+                    showDay(card,"Po zmianie",pair.optJSONObject("after"));
+                }else card.addView(txt("Oczekiwanie na pełne doby o podobnej pogodzie.",14,MUTED,false));
+                body.addView(card);
+            }
+            JSONArray days=comparison.optJSONArray("days");
+            if(days!=null&&days.optJSONObject(0)!=null){
+                LinearLayout card=panel();
+                showDay(card,"Ostatnia zarejestrowana doba",days.optJSONObject(0));
+                body.addView(card);
+            }
+            if(!comparison.isNull("history_status"))note(val(comparison,"history_status"));
+        }
+        action(reportBusy?"Pobieranie raportu…":"Odśwież raport",!reportBusy&&(demo||origin!=null),()->loadReport());
+        action("Pełny raport i historia",!demo&&origin!=null,()->startActivity(new Intent(this,MainActivity.class).putExtra("curve_report",true)));
+    }
     private void tile(LinearLayout row,String label,String value,int color){
         LinearLayout p=panel();LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.setMargins(dp(4),dp(4),dp(4),dp(4));p.setLayoutParams(lp);
         p.addView(txt(label,13,MUTED,false));TextView t=txt(value,27,color,true);t.setPadding(0,dp(5),0,0);p.addView(t);row.addView(p);
@@ -180,7 +317,7 @@ public final class NativeActivity extends Activity {
             section("Obieg grzewczy");LinearLayout r=row();tile(r,"Zasilanie · Two",fmt(v,"two","°"),HOT);tile(r,"Powrót · Twi",fmt(v,"twi","°"),COOL);body.addView(r);
             r=row();tile(r,"Sprężarka · Fact",fmt(v,"fact"," Hz"),ACCENT);tile(r,"Na zewnątrz",fmt(v,"tao","°"),FG);body.addView(r);
             LinearLayout p=panel();line(p,"ΔT wody",fmt(v,"delta"," K"));line(p,"Nastawa z krzywej",fmt(c,"hcurve"," °C"));line(p,"Zadana częstotliwość",fmt(v,"fset"," Hz"));
-            line(p,"CO",val(c,"pch"));line(p,"Tryb",val(c,"mode"));line(p,"Odszranianie",val(v,"defrost"));body.addView(p);
+            line(p,"CO",val(c,"pch"));line(p,"Tryb pracy",combinedMode(a,c));line(p,"Odszranianie",val(v,"defrost"));body.addView(p);
             section("Sprężarka");p=panel();line(p,"Prąd",fmt(v,"current"," A"));line(p,"Napięcie",fmt(v,"voltage"," V"));line(p,"Temperatura",fmt(v,"comp_temp"," °C"));line(p,"MQTT",val(j,"mqtt"));body.addView(p);
             section("Komunikacja");p=panel();JSONObject frames=obj(j,"frames");for(String key:new String[]{"r141","r241"})line(p,key.toUpperCase(Locale.ROOT),fmt(obj(frames,key),"age_s"," s"));
             line(p,"Watchdog",val(obj(j,"watchdog"),"status"));body.addView(p);
@@ -188,6 +325,7 @@ public final class NativeActivity extends Activity {
             section("Adaptive / obserwator");LinearLayout p=panel();line(p,"Sterowanie",controlName(val(a,"control")));line(p,"Odczyt trybu",val(a,"mode"));line(p,"FLimit","1".equals(val(a,"relay"))?"ON":"0".equals(val(a,"relay"))?"OFF":"—");
             line(p,"Propozycja",val(a,"proposed"));line(p,"Próg STOP (model)",fmt(a,"stop_target"," °C"));line(p,"Do STOP (model)",fmt(a,"stop_margin"," K"));
             p.addView(txt(val(a,"reason_pl"),14,FG,false));body.addView(p);
+            showCurveReport();
             JSONObject h=obj(a,"hysteresis");section("Histereza – pomiary");p=panel();line(p,"Cykle w kontekście",val(h,"cycles"));line(p,"Łącznie",val(h,"total"));
             for(String key:new String[]{"twi","two","mean"}){JSONObject s=obj(h,key);p.addView(txt(key.equals("mean")?"Średnia Twi/Two":key.equals("twi")?"Twi – powrót":"Two – zasilanie",14,ACCENT,true));line(p,"START / STOP",fmt(obj(s,"start"),"offset"," K")+" / "+fmt(obj(s,"stop"),"offset"," K"));line(p,"Pasmo",fmt(s,"width"," K"));}
             JSONObject ext=obj(h,"extended");line(p,"Fact przed STOP",fmt(ext,"stop_fact"," Hz"));line(p,"ΔT przed STOP",fmt(ext,"stop_water_delta"," K"));line(p,"Na zewnątrz przed STOP",fmt(ext,"stop_outdoor"," °C"));body.addView(p);
@@ -199,7 +337,7 @@ public final class NativeActivity extends Activity {
             note("Ostatnie 120 próbek, co około 5 sekund podczas pracy aplikacji. Brak trwałej historii. Braki danych przerywają wykres.");
         }else{
             section("Sterowanie");boolean ok=!demo&&fresh()&&!busy&&!writing&&j.optBoolean("control_ready")&&!a.optBoolean("pending");
-            LinearLayout p=panel();line(p,"CO",val(c,"pch"));line(p,"CWU",val(c,"pdhw"));line(p,"Tryb",val(c,"mode"));line(p,"Adaptive",controlName(val(a,"control")));body.addView(p);
+            LinearLayout p=panel();line(p,"CO",val(c,"pch"));line(p,"CWU",val(c,"pdhw"));line(p,"Tryb pracy",combinedMode(a,c));line(p,"Adaptive",controlName(val(a,"control")));body.addView(p);
             for(String key:new String[]{"pch","pdhw"}){String x=val(c,key),next="on".equals(x)?"off":"on";action((key.equals("pch")?"CO":"CWU")+" – "+("on".equals(x)?"wyłącz":"włącz"),ok&&Arrays.asList("on","off").contains(x),()->confirm(key,next,x));}
             String owner=val(a,"control");boolean manual=owner.equals("manual")||owner.equals("legacy")||a.length()==0;
             action("Zmień tryb Quiet / Eco / Turbo",ok&&manual,()->select("mode",val(c,"mode"),new String[]{"quiet","eco","turbo"},new String[]{"Quiet","Eco","Turbo"}));

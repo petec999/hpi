@@ -35,10 +35,12 @@ public final class MainActivity extends Activity {
     private TextView status;
     private String origin;
     private boolean prompting;
-    private static final String DEFAULT_PATH="/v2/";
+    private String startPath;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        boolean report=getIntent().getBooleanExtra("curve_report",false);
+        startPath=report ? "/v2/adaptive-report#curve-comparison" : "/v2/";
         prefs=getSharedPreferences("haierpi", Context.MODE_PRIVATE);
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -53,8 +55,8 @@ public final class MainActivity extends Activity {
         title.setGravity(android.view.Gravity.CENTER_VERTICAL);
         bar.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));
         Button reload=new Button(this);
-        reload.setText("V2");
-        reload.setOnClickListener(v->{if(origin!=null)web.loadUrl(origin+DEFAULT_PATH);});
+        reload.setText(report ? "Raport" : "V2");
+        reload.setOnClickListener(v->{if(origin!=null)web.loadUrl(origin+startPath);});
         bar.addView(reload);
         Button address=new Button(this);
         address.setText("Pulpit");
@@ -156,7 +158,7 @@ public final class MainActivity extends Activity {
     private void open(String address){
         origin=address;
         status.setText("Łączenie: "+origin);
-        web.loadUrl(origin+DEFAULT_PATH);
+        web.loadUrl(origin+startPath);
     }
     private void confirm(String address){
         Runnable apply=()->{
