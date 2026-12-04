@@ -191,7 +191,10 @@ def co_off_evidence(rows, now, panel_confirmed=False):
         if not (isinstance(ci,list) and len(ci)>=2
                 and all(number(x) and x==0 for x in ci[:2])
                 and number(d.get("error")) and d["error"]==0 and d.get("tempzone")=="normal"
-                and d.get("threeway") in ("","CH")
+                # An inactive circuit may omit threeway from status_snapshot.
+                # Independent live OFF proof or explicit fresh co_off frames
+                # are still mandatory below; an absent field alone proves nothing.
+                and ("threeway" not in d or d["threeway"] in ("","CH"))
                 and all(d.get(k)=="off" for k in
                         ("pch","pdhw","ch_heating","defrost","dhw_heating","dhw_ondemand",
                          "ch_cooling","antifreeze","antifreeze_custom","heater",
