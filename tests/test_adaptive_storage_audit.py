@@ -757,8 +757,17 @@ class DeferredInstallTests(unittest.TestCase):
         from unittest.mock import patch
         with patch.dict(self.install["apply_when_idle"].__globals__,LocalPanelIdle=lambda root: "local panel"):
             self.install["apply_when_idle"](self.root)
-        self.check.assert_called_once_with(panel="local panel")
+        self.check.assert_called_once_with(panel="local panel",off_panel=None)
         self.assertEqual(self.apply.call_args.kwargs["panel"],"local panel")
+        self.assertIsNone(self.apply.call_args.kwargs["off_panel"])
+        self.assertIs(self.apply.call_args.kwargs["confirmed"],False)
+
+    def test_existing_runtime_passes_independent_off_panel_to_every_check(self):
+        from unittest.mock import patch, sentinel
+        with patch.dict(self.install["apply_when_idle"].__globals__,LocalPanelIdle=lambda root: sentinel.off_panel):
+            self.install["apply_when_idle"](self.root)
+        self.check.assert_called_once_with(panel=None,off_panel=sentinel.off_panel)
+        self.assertIs(self.apply.call_args.kwargs["off_panel"],sentinel.off_panel)
         self.assertIs(self.apply.call_args.kwargs["confirmed"],False)
 
     def test_a_real_install_failure_is_not_retried(self):

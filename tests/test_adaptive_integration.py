@@ -765,6 +765,32 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(self.r.control,"auto")
             self.assertFalse(self.writes)
 
+    def test_maintenance_off_evidence_requires_confirmed_inactive_circuit(self):
+        import json
+        self.r.choose("auto","legacy")
+        with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""), patch.object(logging,"info") as info:
+            self.refresh_with_co_off()
+            self.r.maintenance_observation()
+            result=json.loads(info.call_args.args[1])
+            self.assertTrue(result["idle"])
+            self.assertTrue(result["co_off"])
+            self.assertEqual((result["fact"],result["fset"]),(0,0))
+            for flag in ("pending","resume_requested","fault"):
+                original=getattr(self.r,flag)
+                setattr(self.r,flag,True)
+                self.r.maintenance_observation()
+                self.assertFalse(json.loads(info.call_args.args[1])["idle"])
+                setattr(self.r,flag,original)
+            self.g["statusdict"]["defrost"]["value"]="on"
+            with patch.object(Decoder,"GetDefrost",return_value="DEFROST"):
+                self.r.maintenance_observation()
+                self.assertFalse(json.loads(info.call_args.args[1])["idle"])
+            self.g["statusdict"]["defrost"]["value"]="off"
+            self.now.return_value+=70
+            self.r.maintenance_observation()
+            self.assertFalse(json.loads(info.call_args.args[1])["idle"])
+        self.assertFalse(self.writes)
+
     def test_empty_circuit_in_active_co_still_disarms_auto(self):
         self.r.choose("auto","legacy")
         with patch.object(Decoder,"GetCompInfo",return_value=[0,0]), patch.object(Decoder,"Get3way",return_value=""):

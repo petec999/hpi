@@ -16,6 +16,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m py_compile adaptive/live_runtime.py tools/patch-adaptive-preview.py
       - run: python -m unittest discover -s tests -p test_adaptive_storage_audit.py -v
+      - name: Verify combined preview features and maintenance guards
+        run: |
+          python -m unittest discover -s tests -p test_adaptive_co_off_maintenance.py -v
+          python -m unittest discover -s tests -p test_capacity_effects.py -v
+          python -m unittest discover -s tests -p test_adaptive_curve_advisor.py -v
+          python -m unittest discover -s tests -p test_curve_comparison.py -v
+          python -m unittest discover -s tests -p test_adaptive_install_queue.py -v
       - name: Test runtime and installer against pinned Stable 1.4.5
         env:
           STABLE_ROOT: /tmp/haierpi-stable
