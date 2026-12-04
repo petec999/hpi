@@ -108,7 +108,8 @@ def idle_evidence(rows, now, confirmed=False):
             stamps=[]
             for t,d in recent:
                 stamp=d.get("frame")
-                if not (d.get("idle") is True and d.get("fact")==0 and d.get("fset")==0
+                if not (d.get("idle") is True and d.get("co_off") is not True
+                        and d.get("fact")==0 and d.get("fset")==0
                         and number(stamp) and 0<=t-stamp<=35):
                     return False
                 stamps.append(stamp)
@@ -189,7 +190,7 @@ def co_off_evidence(rows, now, panel_confirmed=False):
         ci=d.get("compinfo")
         if not (isinstance(ci,list) and len(ci)>=2
                 and all(number(x) and x==0 for x in ci[:2])
-                and d.get("error")==0 and d.get("tempzone")=="normal"
+                and number(d.get("error")) and d["error"]==0 and d.get("tempzone")=="normal"
                 and d.get("threeway") in ("","CH")
                 and all(d.get(k)=="off" for k in
                         ("pch","pdhw","ch_heating","defrost","dhw_heating","dhw_ondemand",
@@ -315,7 +316,7 @@ class LocalPanelIdle:
             self.off_samples.append(now)
             self.off_samples=self.off_samples[-3:]
         return (len(self.off_samples)==3 and self.off_samples[-1]-self.off_samples[0]>=55
-                and 0<=now-self.off_samples[-1]<=5)
+                and 0<=now-self.off_samples[-1]<=35)
 
 
 def require_natural_idle(confirmed=False,panel=None,off_panel=None):
