@@ -76,6 +76,24 @@ class COOffMaintenanceTests(unittest.TestCase):
                     r[-1][2][key]=value
                     self.assertFalse(evidence(r,1001,panel_confirmed=True))
 
+    def test_real_inactive_snapshot_omits_threeway(self):
+        for legacy in (False,True):
+            r=rows(legacy)
+            for _,kind,d in r:
+                if kind=="snapshot":
+                    del d["threeway"]
+            self.assertFalse(natural(r,1001,confirmed=True))
+            self.assertEqual(evidence(r,1001),not legacy)
+            self.assertTrue(evidence(r,1001,panel_confirmed=True))
+            # Explicit null/unknown/DHW are not equivalent to omitted key.
+            for value in (None,"unknown","DHW"):
+                altered=copy.deepcopy(r)
+                altered[-1][2]["threeway"]=value
+                self.assertFalse(evidence(altered,1001,panel_confirmed=True))
+            altered=copy.deepcopy(r)
+            altered[-1][2]["defrost"]="on"
+            self.assertFalse(evidence(altered,1001,panel_confirmed=True))
+
     def test_unknown_protection_state_is_not_off(self):
         r=rows()
         del r[-1][2]["defrost"]
