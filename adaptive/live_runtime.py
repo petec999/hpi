@@ -1174,6 +1174,7 @@ class Runtime:
             data["energy"]=self.energy.summary()
             data["curve_advice"]=self.energy.curve_advice(self.curve_settings(), self.control)
             data["curve_comparison"]=self.energy.curve_comparison()
+            data["curve_shadow_report"]=_ac04_report(self)
             data["operation_24h"]=self.operation.summary(time.time())
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
@@ -1805,6 +1806,7 @@ class Runtime:
         try:
             self.last_tick=now
             _ac03_observe(self,now)
+            _ac04_record(self,now)
             try:
                 if self.insights.resource_due(now):
                     self.insights.resource(now,self.storage_diagnostics())
@@ -2541,7 +2543,8 @@ def _ac03_observe(runtime, now):
             return
         raw = points[_ac03_raw_band(outdoor)]
         meta = {'raw_base': raw, 'native_curve': native, 'confirmed_r101': sample.target,
-                'outside': outdoor}
+                'outside': outdoor, 'two': sample.supply_temp, 'twi': sample.return_temp,
+                'fact': sample.hz, 'fset': sample.requested_hz}
         if (sample.fresh is not True or sample.heating is not True or
                 not runtime.flag(runtime.raw('pch')) or not runtime.gpio('heatdemandpin') or
                 any(flag is not False for flag in (sample.defrost, sample.dhw, sample.override)) or
@@ -2599,3 +2602,132 @@ def _ac03_view(runtime):
     except Exception:
         return {'reason':'no_recent_observation', 'write_authorized':False,
                 'diagnostic_only':True}
+
+# ADAPTIVE CURVE SHADOW REPORT — RAM only; never used as control input.
+from collections import deque as _ac04_deque
+_AC04_VALID = frozenset(('seed','reseed_after_gap','hold_band',
+                        'waiting_for_persistence','shadow_band_changed','raw_persistence_cap'))
+_AC04_RESEED = frozenset(('seed','reseed_after_gap'))
+_AC04_FIELDS = ('raw_base','native_curve','confirmed_r101','outside','two','twi','fact','fset')
+_AC04_SERIES = ('native_curve','shadow','time_only','hysteresis_unbounded')
+_AC04_MAX = 2880
+_AC04_SECONDS = 86400
+_AC04_GAP = 65
+
+
+def _ac04_value(v):
+    return float(v) if _ac03_num(v) else None
+
+
+class CurveShadowReport:
+    """Compare the same eligible adjacent samples; no inferred avoided writes."""
+    def __init__(self):
+        self.rows = _ac04_deque(maxlen=_AC04_MAX)
+
+    def add(self, now, wall, status):
+        if not (_ac03_num(now) and _ac03_num(wall)):
+            return
+        if self.rows and now <= self.rows[-1]['mono']:
+            return
+        while self.rows and now-self.rows[0]['mono'] > _AC04_SECONDS:
+            self.rows.popleft()
+        s = status if isinstance(status, dict) and status.get('observed_at') == now else {}
+        reason = s.get('reason') if isinstance(s.get('reason'), str) else 'no_recent_observation'
+        row = dict(mono=now, at=wall, reason=reason)
+        row.update({k:_ac04_value(s.get(k)) for k in _AC04_FIELDS})
+        vs = s.get('variants')
+        vs = vs if isinstance(vs,dict) else {}
+        results = {'shadow':s}
+        results.update({k:vs.get(k) for k in ('time_only','hysteresis_unbounded')})
+        valid = all(row[k] is not None for k in ('raw_base','native_curve','confirmed_r101','outside'))
+        valid = valid and abs(row['raw_base']-row['native_curve'])<=.11 and abs(row['native_curve']-row['confirmed_r101'])<=.11
+        reseed = False
+        for key, val in results.items():
+            val = val if isinstance(val,dict) else {}
+            r = val.get('reason')
+            v = _ac04_value(val.get('shadow_target'))
+            ok = isinstance(r,str) and r in _AC04_VALID and v is not None and val.get('write_authorized') is False
+            row[key] = v if ok else None
+            row[key+'_candidate'] = _ac04_value(val.get('candidate')) if ok else None
+            row[key+'_reason'] = r if isinstance(r,str) else 'no_recent_observation'
+            valid = valid and ok
+            reseed = reseed or (isinstance(r,str) and r in _AC04_RESEED)
+        row['eligible'] = bool(valid)
+        row['reseed'] = bool(reseed)
+        if not valid:
+            for k in ('shadow','time_only','hysteresis_unbounded'):
+                row[k] = row[k+'_candidate'] = None
+        self.rows.append(row)
+
+    def summary(self, now):
+        rows = [r for r in self.rows if 0 <= now-r['mono'] <= _AC04_SECONDS]
+        changes = {k:0 for k in _AC04_SERIES}
+        paired = covered = 0.0
+        blocked = {}
+        events = []
+        prev = None
+        bins = {}
+        for r in rows:
+            if prev is not None:
+                dt = r['mono']-prev['mono']
+                if 0 < dt <= _AC04_GAP:
+                    covered += dt
+                    if prev['eligible'] and r['eligible'] and not r['reseed']:
+                        paired += dt
+                        for k in _AC04_SERIES:
+                            if r[k] != prev[k]:
+                                changes[k] += 1
+                    elif not prev['eligible'] and not r['eligible'] and prev['reason']==r['reason']:
+                        blocked[r['reason']] = blocked.get(r['reason'],0)+dt
+            changed = prev is None or r['reason']!=prev['reason'] or r['eligible']!=prev['eligible']
+            changed = changed or any(r[k+'_candidate'] is not None for k in ('shadow','time_only','hysteresis_unbounded'))
+            if changed:
+                events.append({k:v for k,v in r.items() if k!='mono'})
+            # Last sampled value in a well-covered, eligible 5-minute bin.
+            slot = int(r['mono']//300)
+            if slot not in bins:
+                bins[slot] = [r, r, r['eligible']]
+            else:
+                z = bins[slot]
+                z[2] = z[2] and r['eligible'] and not r['reseed'] and 0 < r['mono']-z[1]['mono'] <= _AC04_GAP
+                z[1] = r
+            prev = r
+        chart = []
+        for slot,(first,last,ok) in sorted(bins.items()):
+            # Partial trailing and leading windows are not complete.
+            ok = ok and last['mono']-first['mono'] >= 230 and (slot+1)*300 <= now
+            chart.append(dict(slot=slot,at=last['at'],
+                              age_min=round((now-last['mono'])/60,2),
+                              **{k:last[k] if ok else None for k in
+                                 ('raw_base','native_curve','confirmed_r101','shadow','time_only','hysteresis_unbounded')}))
+        span = rows[-1]['mono']-rows[0]['mono'] if rows else 0
+        return dict(available=bool(rows), retention='ram_only', retention_hours=24,
+                    sample_limit=_AC04_MAX, samples=len(rows),
+                    eligible_samples=sum(r['eligible'] for r in rows),
+                    since=rows[0]['at'] if rows else None,
+                    last_at=rows[-1]['at'] if rows else None,
+                    current_age_s=round(now-rows[-1]['mono'],1) if rows else None,
+                    paired_seconds=round(paired,1), covered_seconds=round(covered,1),
+                    gap_seconds=round(max(0,span-covered),1),
+                    excluded_covered_seconds=round(max(0,covered-paired),1),
+                    changes=changes, blocked_seconds={k:round(v,1) for k,v in blocked.items()},
+                    events=events[-60:], chart=chart[-289:],
+                    diagnostic_only=True,write_authorized=False)
+
+
+def _ac04_record(runtime, now):
+    try:
+        if not hasattr(runtime,'_ac04_history'):
+            runtime._ac04_history = CurveShadowReport()
+        runtime._ac04_history.add(now,_ac03_time.time(),getattr(runtime,'_ac03_status',None))
+    except Exception:
+        pass
+
+
+def _ac04_report(runtime):
+    try:
+        h = getattr(runtime,'_ac04_history',None)
+        return (h if h is not None else CurveShadowReport()).summary(_ac03_time.monotonic())
+    except Exception:
+        return {'available':False,'reason':'report_unavailable','retention':'ram_only',
+                'diagnostic_only':True,'write_authorized':False}
