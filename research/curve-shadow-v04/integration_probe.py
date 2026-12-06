@@ -120,6 +120,33 @@ def audit(repo, stable, observer, extra_tests):
             raise AssertionError('Unexpected generated application difference')
         if (baseline/'HPi/GPIO.py').read_bytes() != (patched/'HPi/GPIO.py').read_bytes():
             raise AssertionError('GPIO changed')
+        # Run the same compile-only probe that will be run on the actual host.
+        host = runpy.run_path(str(Path(__file__).with_name('host_probe.py')))
+        before = (baseline/'main.py').read_bytes()
+        ob = observer.read_bytes()
+        report, memory = host['audit_bytes'](before,ob,host['sha'](before))
+        if report['status']!='PASS' or report['write_authorized'] is not False:
+            raise AssertionError('Host probe rejected the reference baseline')
+        if memory!=(patched/'main.py').read_bytes():
+            raise AssertionError('Host probe candidate differs from the installer')
+        if before!=(baseline/'main.py').read_bytes():
+            raise AssertionError('Host probe wrote baseline')
+        for bad_main,bad_ob,bad_hash,reason in (
+            (before,ob,'0'*64,'local_main_sha256_differs_from_expected'),
+            (before,ob+b'\n',host['sha'](before),'observer_blob_mismatch'),
+            (memory,ob,host['sha'](memory),'installed_runtime_blob_mismatch'),
+            (b'pass\n',ob,host['sha'](b'pass\n'),'expected_one_embedded_runtime'),
+        ):
+            try:
+                host['audit_bytes'](bad_main,bad_ob,bad_hash)
+            except ValueError as exc:
+                if str(exc)!=reason:
+                    raise
+            else:
+                raise AssertionError('Host probe did not block '+reason)
+        import json
+        print('HOST_PROBE_REFERENCE '+json.dumps(report,sort_keys=True),flush=True)
+        print('HOST PROBE candidate byte equality and four negative cases: PASS',flush=True)
         # Upgrade an already generated baseline in the same disposable fixture.
         materialize_plan(plan,baseline)
         if (baseline/'main.py').read_bytes() != (patched/'main.py').read_bytes():
