@@ -9,7 +9,7 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Inspect pinned Stable heating control source
         run: |
           set -euo pipefail
