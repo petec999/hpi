@@ -9,8 +9,8 @@ jobs:
   python39:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.9'
       - name: Validate runtime compatibility with installed HaierPi Python 3.9
@@ -32,8 +32,8 @@ jobs:
     needs: python39
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Validate full integrated test suite
@@ -83,7 +83,7 @@ jobs:
           print(f'{target}: {target.stat().st_size} bytes')
           PY
           sha256sum dist/HaierPi-MQTT-Diagnostyka-2026-11-25.zip > dist/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: HaierPi-MQTT-Diagnostyka-2026-11-25
           path: |
