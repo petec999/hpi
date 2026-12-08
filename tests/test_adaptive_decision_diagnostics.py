@@ -7,12 +7,64 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from adaptive.energy import EnergyMonitor
-from adaptive.live_runtime import CapacityResponse, Runtime
-from adaptive.regulator import AdaptiveReport, Regulator, Sample
+from adaptive.live_runtime import CapacityResponse, HeaterReductionWatch, Runtime
+from adaptive.regulator import AdaptiveReport, Decision, Regulator, Sample
 
 
 class DecisionDiagnosticsTest(unittest.TestCase):
     baseline=Sample(0,34,30,32.8,39,39,"eco",True,True,False,True)
+
+    def test_polish_descriptions_cover_existing_history_and_home_assistant(self):
+        client = Mock()
+        client.publish.return_value = SimpleNamespace(rc=0)
+        r = Runtime({"services":[client], "mqtt_topic":"hpi"})
+        r.publish_reason(0)
+        self.assertIn("Adaptive nie steruje", client.publish.call_args.args[1])
+        old_message = "hold: settling, balanced or recovering"
+        self.assertIn("utrzymuje poziom mocy", r.display_reason(None,old_message))
+        r.report.event("owner","auto","selected auto")
+        r.report.event("issued","auto","eco → turbo | increase available capacity | Two 32.8 / target 34.0")
+        r.report.event("fault","auto","command readback did not match")
+        events=r.report_view()["events"]
+        self.assertEqual(events[0]["detail_pl"],"Wybrany sposób sterowania: Auto")
+        self.assertIn("Potwierdzony niedobór",events[1]["detail_pl"])
+        self.assertIn("zasilanie 32.8°C, zadana 34.0°C",events[1]["detail_pl"])
+        self.assertEqual(events[2]["detail_pl"],"Pompa odczytała inne ustawienie niż wysłane")
+        self.assertNotIn("detail_pl",r.report.events[0])
+
+    def test_heater_observes_stalled_supply_and_distinguishes_stop_proposals(self):
+        report = AdaptiveReport()
+        watch = HeaterReductionWatch()
+        sample = replace(self.baseline, supply_temp=32)
+        recovering = Decision(4, 4, "hold: supply recovering", supply_trend=-0.12)
+        holding = replace(recovering, supply_trend=0)
+        reduce = Decision(4, 0, "reduce before overshoot", supply_trend=0, risk="surplus")
+        for stamp in range(0, 1830, 30):
+            watch.observe(report, sample, stamp, recovering, 2, 30, 0.08)
+        self.assertFalse(report.events)
+        for stamp, decision in ((1830, holding), (1860, reduce), (1890, reduce),
+                                (1920, replace(reduce, risk="cycling_risk"))):
+            watch.observe(report, sample, stamp, decision, 2, 30, 0.08)
+        self.assertEqual([e["kind"] for e in report.events],
+                         ["heater_co_shortfall", "heater_reduction", "heater_stop_reduction"])
+        self.assertIn("Eco + FLimit → Quiet + FLimit", report.events[1]["detail"])
+
+    def test_heater_requires_continuity_and_unchanged_target(self):
+        sample = replace(self.baseline, supply_temp=31)
+        decision = Decision(4, 4, "hold", supply_trend=0)
+        for cause in ("frame gap", "target change", "water recovered"):
+            with self.subTest(cause=cause):
+                watch, report = HeaterReductionWatch(), AdaptiveReport()
+                for stamp in range(0, 900, 30):
+                    watch.observe(report, sample, stamp, decision, 2, 15, 0.08)
+                stamp = 990 if cause == "frame gap" else 900
+                current = replace(sample, target=35) if cause == "target change" else sample
+                if cause == "water recovered":
+                    watch.observe(report, replace(sample, supply_temp=34), stamp, decision, 2, 15, 0.08)
+                    stamp += 30
+                for later in (stamp, stamp, stamp + 30):
+                    watch.observe(report, current, later, decision, 2, 15, 0.08)
+                self.assertFalse(report.events)
 
     def test_overlapping_confirmed_increases_and_defrost(self):
         tracker=CapacityResponse()
