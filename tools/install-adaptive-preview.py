@@ -108,7 +108,8 @@ def idle_evidence(rows, now, confirmed=False):
             stamps=[]
             for t,d in recent:
                 stamp=d.get("frame")
-                if not (d.get("idle") is True and d.get("fact")==0 and d.get("fset")==0
+                if not (d.get("idle") is True and d.get("co_off") is not True
+                        and d.get("fact")==0 and d.get("fset")==0
                         and number(stamp) and 0<=t-stamp<=35):
                     return False
                 stamps.append(stamp)
@@ -133,6 +134,91 @@ def idle_evidence(rows, now, confirmed=False):
         return series_ok(telemetry, fresh=True)
     # Bootstrap older releases: logs alone cannot establish RS485 freshness.
     return confirmed
+
+def confirmed_co_off_panel(state):
+    """Authenticated legacy runtime positively identifies an inactive circuit."""
+    if not isinstance(state,dict):
+        return False
+    adaptive=state.get("adaptive")
+    controls=state.get("controls")
+    values=state.get("values")
+    frames=state.get("frames")
+    if not all(isinstance(v,dict) for v in (adaptive,controls,values,frames)):
+        return False
+    if not (state.get("control_ready") is True
+            and adaptive.get("ready") is False
+            and adaptive.get("activation_blocker")=="CO wyłączone. Adaptive czeka na ponowne włączenie ogrzewania"
+            and adaptive.get("control") in ("auto","legacy","manual","shadow")
+            and adaptive.get("pending") is False
+            and "fault" in adaptive and adaptive["fault"] is None
+            and adaptive.get("auto_resume_pending") is False
+            and adaptive.get("experiment_resume_pending") is False
+            and controls.get("pch")=="off" and controls.get("pdhw")=="off"
+            and values.get("defrost") is False
+            and all(type(values.get(k)) in (int,float) and values[k]==0
+                    for k in ("fact","fset"))):
+        return False
+    for key in ("r141","r241"):
+        frame=frames.get(key)
+        if not isinstance(frame,dict):
+            return False
+        age=frame.get("age_s")
+        if not (frame.get("fresh") is True and type(age) in (int,float) and 0<=age<=15):
+            return False
+    return True
+
+
+def co_off_evidence(rows, now, panel_confirmed=False):
+    """Accept an explicitly OFF circuit, not an arbitrary missing valve/state."""
+    def number(x):
+        return type(x) in (int,float) and math.isfinite(x)
+
+    def series(kind):
+        recent=[(t,d) for t,k,d in rows if k==kind][-3:]
+        if len(recent)!=3 or not all(number(t) and isinstance(d,dict) for t,d in recent):
+            return []
+        times=[t for t,_ in recent]
+        if not (number(now) and 0<=now-times[-1]<=35 and times[-1]-times[0]>=55
+                and all(0<b-a<=45 for a,b in zip(times,times[1:]))):
+            return []
+        return recent
+
+    snapshots, maintenance=series("snapshot"), series("maintenance")
+    if not snapshots or not maintenance:
+        return False
+    for _,d in snapshots:
+        ci=d.get("compinfo")
+        if not (isinstance(ci,list) and len(ci)>=2
+                and all(number(x) and x==0 for x in ci[:2])
+                and number(d.get("error")) and d["error"]==0 and d.get("tempzone")=="normal"
+                # An inactive circuit may omit threeway from status_snapshot.
+                # Independent live OFF proof or explicit fresh co_off frames
+                # are still mandatory below; an absent field alone proves nothing.
+                and ("threeway" not in d or d["threeway"] in ("","CH"))
+                and all(d.get(k)=="off" for k in
+                        ("pch","pdhw","ch_heating","defrost","dhw_heating","dhw_ondemand",
+                         "ch_cooling","antifreeze","antifreeze_custom","heater",
+                         "service_set_pump","service_set_heater","anti_legionella_active",
+                         "dhw_heater_assist_active"))):
+            return False
+    stamps=[]
+    for t,d in maintenance:
+        stamp=d.get("frame")
+        if not (d.get("co_off") is True and d.get("idle") is True
+                and all(number(d.get(k)) and d[k]==0 for k in ("fact","fset"))
+                and number(stamp) and 0<=t-stamp<=35):
+            break
+        stamps.append(stamp)
+    if len(stamps)==3 and all(b>a for a,b in zip(stamps,stamps[1:])):
+        return True
+    # Old runtime reports an empty maintenance sample when snapshot() raises
+    # InactiveCircuit. Only independently confirmed live panel evidence can
+    # distinguish that case from a stale/invalid frame. Never accept it alone.
+    return panel_confirmed is True and all(
+        d.get("idle") is False and "frame" in d and d["frame"] is None
+        and "fact" not in d and "fset" not in d and "co_off" not in d
+        for _,d in maintenance)
+
 
 class LocalPanelIdle:
     """Independent live frame evidence for a preview predating maintenance logs."""
@@ -159,6 +245,8 @@ class LocalPanelIdle:
                                                 urllib.request.HTTPCookieProcessor(jar))
         self.samples=[]
         self.invocation=None
+        self.off_samples=[]
+        self.off_invocation=None
 
     def read(self):
         with self.opener.open(self.url,timeout=6) as response:
@@ -211,7 +299,30 @@ class LocalPanelIdle:
             self.samples=self.samples[-3:]
         return len(self.samples)==3
 
-def require_natural_idle(confirmed=False,panel=None):
+    def observe_co_off(self,invocation):
+        """Three fresh independent authenticated OFF observations."""
+        start=time.monotonic()
+        try:
+            state=self.read()
+        except (OSError,ValueError,RuntimeError,urllib.error.URLError):
+            self.off_samples.clear()
+            return False
+        now=time.monotonic()
+        if (self.off_invocation!=invocation or
+                (self.off_samples and now-self.off_samples[-1]>45)):
+            self.off_samples.clear()
+        self.off_invocation=invocation
+        if not (0<=now-start<=5 and confirmed_co_off_panel(state)):
+            self.off_samples.clear()
+            return False
+        if not self.off_samples or now-self.off_samples[-1]>=28:
+            self.off_samples.append(now)
+            self.off_samples=self.off_samples[-3:]
+        return (len(self.off_samples)==3 and self.off_samples[-1]-self.off_samples[0]>=55
+                and 0<=now-self.off_samples[-1]<=35)
+
+
+def require_natural_idle(confirmed=False,panel=None,off_panel=None):
     invocation=systemctl("show","-p","InvocationID","--value","haier")
     if len(invocation)!=32 or any(c not in "0123456789abcdef" for c in invocation):
         raise MaintenanceBlocked("Cannot identify active service")
@@ -245,8 +356,19 @@ def require_natural_idle(confirmed=False,panel=None):
             continue
     rows.sort(key=lambda x:x[0])
     live_confirmed=panel.observe(invocation) if panel is not None else False
-    if (panel is not None and not live_confirmed) or not idle_evidence(rows,time.monotonic(),confirmed or live_confirmed):
-        raise MaintenanceBlocked("Update deferred: compressor running, priority active, or idle telemetry not verified. Nothing restarted. First upgrade requires --apply-confirmed-idle after checking fresh Fact/Fset=0 in the live panel.")
+    natural=(panel is None or live_confirmed) and idle_evidence(rows,time.monotonic(),confirmed or live_confirmed)
+    if not natural:
+        off=panel is None and co_off_evidence(rows,time.monotonic())
+        if not off and panel is None and off_panel is not None:
+            # The True argument below only checks eligibility for a live
+            # read. It never authorizes maintenance without actual panel proof.
+            if co_off_evidence(rows,time.monotonic(),panel_confirmed=True):
+                off=off_panel.observe_co_off(invocation) and co_off_evidence(
+                    rows,time.monotonic(),panel_confirmed=True)
+            else:
+                off_panel.off_samples.clear()
+        if not off:
+            raise MaintenanceBlocked("Update deferred: compressor running, priority active, or idle telemetry not verified. Nothing restarted. Older preview with CO off also requires fresh authenticated panel evidence.")
     if systemctl("show","-p","InvocationID","--value","haier")!=invocation:
         raise MaintenanceBlocked("Service changed during maintenance check")
 
@@ -305,22 +427,28 @@ def apply_when_idle(root):
         print("Preview already installed; no restart.")
         return
     panel=None
+    off_panel=None
     if "Adaptive maintenance: " not in (root/"main.py").read_text(encoding="utf-8"):
         panel=LocalPanelIdle(root)
         print("First upgrade: checking live RS485 readings through the local panel and service journal.",flush=True)
+    else:
+        try:
+            off_panel=LocalPanelIdle(root)
+        except (OSError,ValueError,RuntimeError,configparser.Error):
+            print("No usable saved panel session for legacy CO-off verification. Natural idle or explicit new maintenance evidence is still supported.",flush=True)
     expected={path:hashlib.sha256(raw).digest() for path,raw,_ in pending}
     del pending  # Release staged application bytes during a long compressor run.
-    print("Waiting for verified natural idle. The haier service keeps running.",flush=True)
+    print("Waiting for verified natural idle or positively confirmed CO-off. The haier service keeps running.",flush=True)
     while True:
         try:
-            require_natural_idle(panel=panel)
-            apply(root,confirmed=False,expected=expected,panel=panel)
+            require_natural_idle(panel=panel,off_panel=off_panel)
+            apply(root,confirmed=False,expected=expected,panel=panel,off_panel=off_panel)
             return
         except MaintenanceBlocked:
             # All maintenance deferrals occur before the service is stopped.
             time.sleep(30)
 
-def apply(root,confirmed=False,expected=None,panel=None):
+def apply(root,confirmed=False,expected=None,panel=None,off_panel=None):
     interpreter=root/"env/bin/python"
     with open("/run/lock/haierpi-1454.lock","w") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -338,14 +466,14 @@ def apply(root,confirmed=False,expected=None,panel=None):
         for path,_,_ in pending:
             if os.statvfs(path).f_flag&os.ST_RDONLY:
                 raise RuntimeError("Read-only storage; no remount: "+str(path))
-        require_natural_idle(confirmed,panel=panel)
+        require_natural_idle(confirmed,panel=panel,off_panel=off_panel)
         backup=Path(tempfile.mkdtemp(prefix=".before-adaptive-",dir=root))
         for path,_,_ in pending:
             dest=backup/path.relative_to(root)
             dest.parent.mkdir(parents=True,exist_ok=True)
             shutil.copy2(path,dest)
         try:
-            require_natural_idle(confirmed,panel=panel)
+            require_natural_idle(confirmed,panel=panel,off_panel=off_panel)
         except MaintenanceBlocked:
             shutil.rmtree(backup)
             raise

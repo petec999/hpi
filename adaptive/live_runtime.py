@@ -2065,6 +2065,16 @@ class Runtime:
                 idle=(s.hz==0 and s.requested_hz==0 and not
                     (s.defrost or s.dhw or s.override or s.error or self.pending or
                      self.g.get("newframe") or self.resume_requested) and zone=="normal"))
+        except InactiveCircuit:
+            # snapshot() raises this only after four complete recent frames,
+            # independent CO OFF readbacks, zero actual/requested frequency,
+            # clear circuit bits and successful priority/activation checks.
+            # Do not reinterpret any other decoder or telemetry failure.
+            if (self.control in ("auto","legacy","manual","shadow")
+                    and self.fault is None and not self.pending
+                    and not self.g.get("newframe") and not self.resume_requested):
+                result.update(frame=frames["R241"][0],fact=0.0,fset=0.0,
+                              idle=True,co_off=True)
         except Exception:
             pass
         self.g["logging"].info("Adaptive maintenance: %s",json.dumps(result,separators=(",",":")))
