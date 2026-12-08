@@ -138,6 +138,114 @@ class CapacityResponse:
                 row["next"]=900
 
 
+def summarize_capacity_effects(records):
+    """Describe sampled response to acknowledged increases; never tune policy.
+
+    Compare the pre-command reading with the existing +5/+15 min checkpoints.
+    A checkpoint is not a continuous window or a causal estimate. Flags, a
+    changed target, missing samples or ambiguous IDs invalidate classification.
+    """
+    stages = {"before", "+5min", "+15min"}
+    groups = {}
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        ident, stage = row.get("id"), row.get("stage")
+        if not isinstance(ident, str) or not ident or not isinstance(stage, str) or stage not in stages:
+            continue
+        groups.setdefault(ident, {}).setdefault(stage, []).append(row)
+
+    def number(row, key):
+        value = row.get(key)
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+
+    def delta(a, b, key):
+        x, y = number(a, key), number(b, key)
+        return round(y - x, 3) if x is not None and y is not None else None
+
+    def gap(row):
+        two, target = number(row, "two_c"), number(row, "target_c")
+        return round(two - target, 3) if two is not None and target is not None else None
+
+    def flags(row):
+        value = row.get("flags")
+        return set(value) if isinstance(value, list) and all(isinstance(v, str) for v in value) else {"invalid_flags"}
+
+    def configuration_kind(before, after):
+        for mode in ("quiet", "eco", "turbo"):
+            if before == mode + " + FLimit" and after == mode + " / OFF":
+                return "flimit_removed"
+        if isinstance(before, str) and isinstance(after, str) and before.split()[0:1] != after.split()[0:1]:
+            return "preset_change"
+        return "other"
+
+    result = []
+    for ident, group in groups.items():
+        baselines = group.get("before", [])
+        prior_issues = set()
+        for stage, due in (("+5min", 300), ("+15min", 900)):
+            checkpoints = group.get(stage, [])
+            if not checkpoints:
+                continue
+            b, c = (baselines[0] if len(baselines) == 1 else {}), checkpoints[0]
+            issues = flags(b) | flags(c)
+            if len(baselines) != 1 or len(checkpoints) != 1:
+                issues.add("ambiguous_or_missing_sample")
+            if any(not isinstance(c.get(k), str) or not c[k] or c[k] != b.get(k) for k in ("before", "after")):
+                issues.add("configuration_mismatch")
+            elapsed = number(c, "elapsed_s")
+            if elapsed is None or not due <= elapsed <= due + 60:
+                issues.add("outside_checkpoint_window")
+            target_change = delta(b, c, "target_c")
+            if target_change is None or abs(target_change) > .25:
+                issues.add("target_changed_or_missing")
+            fact, fset = delta(b, c, "fact_hz"), delta(b, c, "fset_hz")
+            g0, g1 = gap(b), gap(c)
+            gap_change = None if g0 is None or g1 is None else round(g1 - g0, 3)
+            if fact is None or fset is None or gap_change is None or any(
+                number(row, key) is None or number(row, key) <= 0
+                for row in (b, c) for key in ("fact_hz", "fset_hz")
+            ):
+                issues.add("invalid_or_missing_readings")
+            # A prior contaminated checkpoint also invalidates the longer window.
+            if stage == "+15min":
+                earlier = group.get("+5min", [])
+                if len(earlier) != 1:
+                    issues.add("missing_or_ambiguous_5min")
+                else:
+                    issues.update(prior_issues)
+            if stage == "+5min":
+                prior_issues = set(issues)
+            response = water = "inconclusive"
+            if not issues:
+                if fact >= 5:
+                    response = "fact_increased"
+                elif fset >= 5:
+                    response = "requested_increase_without_fact_rise"
+                elif fact <= -5:
+                    response = "fact_decreased"
+                else:
+                    response = "no_fact_rise_at_checkpoint"
+                if g0 >= -.25:
+                    water = "new_deficit" if g1 < -.25 else "no_initial_deficit"
+                elif g1 >= -.25:
+                    water = "within_target_tolerance"
+                elif gap_change >= .3:
+                    water = "deficit_reduced"
+                elif gap_change <= -.3:
+                    water = "deficit_worsened"
+                else:
+                    water = "deficit_persists"
+            result.append({"id": ident, "stage": stage, "at": number(c, "at"),
+                           "before": c.get("before"), "after": c.get("after"),
+                           "change_kind": configuration_kind(c.get("before"), c.get("after")),
+                           "flags": sorted(issues), "response": response, "water": water,
+                           "delta_fact_hz": fact, "delta_fset_hz": fset,
+                           "delta_power_kw": delta(b, c, "power_kw"),
+                           "gap_before_k": g0, "gap_after_k": g1, "delta_gap_k": gap_change})
+    return result
+
+
 class Runtime:
     OWNER_NAMES={"auto":"Auto","legacy":"standardowa automatyka HaierPi","manual":"sterowanie ręczne",
                  "shadow":"obserwacja","experiment":"test aktywny"}
@@ -1097,6 +1205,7 @@ class Runtime:
                                 event["detail_pl"]="Pomiar "+stage+". Wyniki w tabeli reakcji po zwiększeniu mocy."
                     except ValueError:
                         pass
+            data["capacity_effects"]=summarize_capacity_effects(data["capacity_responses"])
             return data
 
     def register_view(self):
