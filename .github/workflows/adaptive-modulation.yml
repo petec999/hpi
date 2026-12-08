@@ -12,8 +12,8 @@ jobs:
       matrix:
         python: ['3.9', '3.11']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -p 'test_adaptive_*.py' -v
@@ -21,7 +21,7 @@ jobs:
   stable-writer-audit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify and inspect pinned upstream Stable
         run: |
           curl -fsSL --retry 3 https://raw.githubusercontent.com/kamilostatek/hpi/93887c747d5c7171752032341319bd3eccebe1ab/1.4.5_stable.tar.gz -o /tmp/stable.tar.gz

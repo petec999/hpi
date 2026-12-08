@@ -31,8 +31,8 @@ jobs:
       matrix:
         python-version: ['3.9', '3.11']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check syntax of deployment scripts
@@ -63,7 +63,7 @@ jobs:
     needs: source-and-tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Download upstream HaierPi Stable 1.4.5 and alpha13 for comparison
         run: |
           set -euo pipefail
@@ -93,7 +93,7 @@ jobs:
             HaierPi-1.4.5_3/upstream/1.4.5_stable.tar.gz \
             | sha256sum \
             | grep ca803a3f8777efa75a40739d2efeb0362365ffa4291d3eb76d9a231c6cb53976
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: HaierPi-1.4.5_3
           path: |
@@ -106,8 +106,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: HaierPi-1.4.5_3
           path: dist
