@@ -12,6 +12,9 @@ from adaptive.regulator import Regulator, Sample, LEVELS, Learning, STOP_HYSTERE
 class SelectionBlocked(ValueError):
     """Safe, fixed activation reason exposed to authenticated UI."""
 
+class InactiveCircuit(SelectionBlocked):
+    """Fresh pump data confirms that CO is switched off and no circuit is active."""
+
 class HeaterReductionWatch:
     """Record Auto decisions made during a sustained CO heater request."""
     def __init__(self):
@@ -583,7 +586,11 @@ class Runtime:
             saved=self.continuous_trial.checkpoint()
             self.choose("experiment","manual",resume_record=saved)
         else:
-            self.choose("auto","manual")
+            try:
+                self.choose("auto","manual")
+            except InactiveCircuit:
+                # CO can switch off between the boot check and choose's fresh read.
+                return
         self.g["logging"].info("Adaptive %s restored after restart; fresh telemetry verified",mode)
 
     def note(self,key,regs):
@@ -648,8 +655,6 @@ class Runtime:
         power=int(a[0])&255
         heating=bool(power&1 and power&4 and not power&2) and self.gpio("heatdemandpin")
         valve=str(p.Get3way(b)).upper()
-        if valve not in ("CH","DHW"):
-            raise ValueError("unknown valve")
         defrost=str(p.GetDefrost(b)).upper()
         frost=str(p.GetAntifreeze(b)).upper()
         # Existing decoders return textual flags; unknown values fail closed.
@@ -677,6 +682,14 @@ class Runtime:
         if zone not in ("normal","frost","warm"):
             raise ValueError("invalid zone")
         curve=self.number(self.raw("hcurve"))
+        if valve not in ("CH","DHW"):
+            # Get3way returns '' when both R141 circuit bits are clear.
+            # Require independent OFF readbacks before treating that as a normal stop.
+            if (valve=="" and not (b[0]&0x0600) and not (power&1)
+                    and not self.flag(self.raw("pch")) and not self.flag(self.raw("ch_heating"))
+                    and s.hz==s.requested_hz==0 and self.activation_reason(s,zone,curve) is None):
+                raise InactiveCircuit("CO wyłączone. Adaptive czeka na ponowne włączenie ogrzewania")
+            raise ValueError("unknown valve")
         return s,zone,curve,f["R201"][0]
 
     def priority(self):
@@ -772,6 +785,8 @@ class Runtime:
             if mode in ("auto","experiment"):
                 try:
                     s,zone,curve,_=self.snapshot()
+                except InactiveCircuit:
+                    raise
                 except Exception:
                     raise SelectionBlocked("Brak pełnego, świeżego odczytu pompy lub GPIO") from None
                 reason=self.activation_reason(s,zone,curve)
@@ -980,7 +995,10 @@ class Runtime:
             self.status["reason_pl"]="Postój – potwierdzanie progu STOP przed przygotowaniem"
             return True
         with self.serial_lock:
-            current,z,actual_target,_=self.snapshot()
+            try:
+                current,z,actual_target,_=self.snapshot()
+            except InactiveCircuit:
+                return True
             if (not self.idle_snapshot_valid(current,z,actual_target)
                     or (current.mode,current.relay)!=(s.mode,s.relay)
                     or abs(current.target-s.target)>0.25 or self.g.get("newframe")):
@@ -1750,6 +1768,10 @@ class Runtime:
                 self.experiment_idle=None
                 self.experiment_guard.reset()
                 self.continuous_trial.reset("comfort_or_telemetry")
+                if isinstance(e,InactiveCircuit) and self.control=="auto" and self.pending is None:
+                    self.invalid_since=None
+                    self.status={"reason":"CH switched off","reason_pl":str(e),"risk":"paused"}
+                    return
                 if self.invalid_since is None:
                     self.invalid_since=now
                 if self.pending and now>self.pending[2]:
@@ -1840,7 +1862,10 @@ class Runtime:
                 return
             # Re-read immediately, and serialize against legacy set_newframe callers.
             with self.serial_lock:
-                current,z,actual_target,_=self.snapshot()
+                try:
+                    current,z,actual_target,_=self.snapshot()
+                except InactiveCircuit:
+                    return
                 if z!="normal" or current.override or current.defrost or current.dhw or current.error or not current.heating or current.hz<=0 or current.requested_hz<=0 or (current.mode,current.relay)!=(s.mode,s.relay) or abs(current.target-s.target)>0.25 or abs(actual_target-current.target)>1 or self.g.get("newframe"):
                     return
                 mode,relay=LEVELS[d.proposed]
@@ -2166,6 +2191,9 @@ class Runtime:
                                "state":state,"state_pl":self.CAPACITY_NAMES[state],"state_seconds":seconds}
                 if blocker is not None or self.pending is not None or not self.flag(self.raw("pch")) or not self.gpio("heatdemandpin"):
                     model["start_eta_min"]=model["stop_eta_min"]=None
+            except InactiveCircuit as e:
+                actual=relay=zone=curve=model=None
+                blocker=str(e)
             except Exception:
                 actual=relay=zone=curve=model=None
                 blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
