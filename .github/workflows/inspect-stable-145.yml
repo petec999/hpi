@@ -11,7 +11,7 @@ jobs:
   upstream-comparison:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Fetch pinned public upstream archives
         run: |
           set -euo pipefail
