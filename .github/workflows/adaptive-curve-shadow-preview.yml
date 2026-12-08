@@ -9,6 +9,8 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      AUDIT_BASE: 0fca6dad8fa0983b1a9a6523d034e44e5fb43389
     strategy:
       fail-fast: false
       matrix:
@@ -16,7 +18,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -24,9 +25,10 @@ jobs:
       - name: Require exact audited Runtime and unchanged installer
         run: |
           set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$AUDIT_BASE"
           python - <<'PY'
-          import pathlib, subprocess, runpy
-          base='f8bb11d05ff1654f0c181d21b715578d2ab3d274'
+          import os, pathlib, subprocess, runpy
+          base=os.environ['AUDIT_BASE']
           p=pathlib.Path
           audit=runpy.run_path('research/curve-shadow-v04/integration_probe.py')
           original=subprocess.check_output(['git','show',base+':adaptive/live_runtime.py'])
@@ -47,5 +49,5 @@ jobs:
           curl -fsSL --retry 3 'https://raw.githubusercontent.com/petec999/hpi/744b1ff242cd4f61ef833f2739fd48da8fbe07ee/1.4.5_stable.tar.gz' -o "$work/stable.tar.gz"
           echo "ca803a3f8777efa75a40739d2efeb0362365ffa4291d3eb76d9a231c6cb53976  $work/stable.tar.gz" | sha256sum -c -
           tar -xzf "$work/stable.tar.gz" -C "$work/stable"
-          git archive f8bb11d05ff1654f0c181d21b715578d2ab3d274 | tar -xf - -C "$work/base"
+          git archive "$AUDIT_BASE" | tar -xf - -C "$work/base"
           python "$work/base/research/curve-shadow-v04/integration_probe.py" --repo "$work/base" --stable-root "$work/stable"
