@@ -1,5 +1,6 @@
 """Passive Data Quality, Defrost and Frost advisors. No actuator interfaces."""
 from collections import Counter, deque
+from bisect import bisect_right
 from statistics import median
 import math
 import time
@@ -144,7 +145,7 @@ def defrost_cycles(rows):
     return cycles[-16:]
 
 
-def energy_window(w, intervals, meter):
+def energy_window(w, intervals, meter, ends=None):
     """Join existing accepted energy intervals by their exact monotonic boundaries."""
     if not meter or not stable(w) or not all(continuous(a,b) for a,b in zip(w,w[1:])):
         return None
@@ -157,6 +158,8 @@ def energy_window(w, intervals, meter):
     electricity = heat = 0.0
     used = 0
     # row: end, group, mode, duration, kWh, heat, wall, band, signed heat, session
+    if ends is not None:
+        intervals=intervals[bisect_right(ends,start+EPS):bisect_right(ends,end+EPS)]
     for row in intervals:
         if row[0] <= start+EPS or row[0] > end+EPS:
             continue
@@ -186,6 +189,11 @@ def energy_window(w, intervals, meter):
 
 def frost_report(rows, intervals, meter):
     windows, events = [], []
+    ends=[r[0] for r in intervals]
+    # The producer's monotonic intervals are ordered; fail closed if not.
+    if any(not number(t) for t in ends) or any(b<=a for a,b in zip(ends,ends[1:])):
+        return dict(windows=[],events=[],eligible_windows=0,meter_required=True,
+                    frost_not_proven=True,reason="unordered_meter_intervals")
     segment = []
     reference = None
     low = 0
@@ -200,7 +208,7 @@ def frost_report(rows, intervals, meter):
         segment.append(r)
         if segment[-1]["mono"]-segment[0]["mono"] < 300:
             continue
-        w=energy_window(segment,intervals,meter)
+        w=energy_window(segment,intervals,meter,ends)
         segment=[r]
         if w is None:
             reference=None

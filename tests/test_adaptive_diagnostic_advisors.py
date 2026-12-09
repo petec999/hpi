@@ -71,6 +71,12 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(frost_report(a[:11]+[dict(r,tao=3) for r in a[11:]],intervals,True)["events"],[])
         self.assertIsNone(energy_window(a[:11],[interval(t,e=-.01) for t in range(30,301,30)],True))
 
+    def test_packaged_with_runtime(self):
+        installer=(ROOT/"install-adaptive-preview.sh").read_text()
+        files=installer.split("FILES=(",1)[1].split(")",1)[0].split()
+        self.assertIn("adaptive/diagnostic_advisors.py",files)
+        self.assertTrue(all((ROOT/p).is_file() for p in files))
+
     def test_fault_isolation_and_ui(self):
         class Broken:
             @property

@@ -10,3 +10,5 @@ Passive diagnostics, independent of the existing Auto/Manual/Shadow/Legacy regul
 The observer uses cached frame decoding and existing asynchronous energy results. No new actuator routes, GPIO outputs, MQTT subscriptions, HA requests or RS485 requests. All new history is bounded to 24 h/2880 samples in RAM and lost on restart. The UI shares the existing authenticated report endpoint. No new disk writes. All thresholds are research criteria, not controller settings.
 
 The branch is based on the Curve Shadow Report preview. Hardware installation is not confirmed by repository tests. Require CI, decoder/readback verification and existing installer dry-run before any queued idle/CO-off deployment. No household data is committed. 
+
+The pinned shell installer includes the new observer module in its explicit staging manifest; the packaging regression test checks every manifest path. Meter windows use a monotonic interval index and reject unordered intervals.
