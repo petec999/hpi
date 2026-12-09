@@ -1,0 +1,93 @@
+name: Passive diagnostic advisors
+on:
+  push:
+    branches: [feature/adaptive-diagnostic-advisors]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.11']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Fetch pinned Stable
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/diagnostic-stable
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/petec999/hpi/744b1ff242cd4f61ef833f2739fd48da8fbe07ee/1.4.5_stable.tar.gz' -o /tmp/stable.tar.gz
+          echo 'ca803a3f8777efa75a40739d2efeb0362365ffa4291d3eb76d9a231c6cb53976  /tmp/stable.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/stable.tar.gz -C /tmp/diagnostic-stable
+      - name: Existing and new tests
+        run: STABLE_ROOT=/tmp/diagnostic-stable python -m unittest discover -s tests -p 'test_adaptive_*.py' -v
+      - name: Verify unchanged regulator and exact installer upgrade
+        run: |
+          set -euo pipefail
+          git diff --exit-code 511a779f231ebe0a9d9f5ec13d59cb006370a1a2 -- adaptive/regulator.py adaptive/energy.py adaptive/curve_advisor.py adaptive/curve_archive.py adaptive/curve_comparison.py
+          mkdir -p /tmp/diagnostic-base
+          git archive 511a779f231ebe0a9d9f5ec13d59cb006370a1a2 | tar -xf - -C /tmp/diagnostic-base
+          python - <<'PY'
+          import ast, pathlib, runpy, shutil, tempfile, subprocess
+          p=pathlib.Path
+          base=p('/tmp/diagnostic-base')
+          before=(base/'adaptive/live_runtime.py').read_text()
+          after=p('adaptive/live_runtime.py').read_text()
+          for line in ['from adaptive.diagnostic_advisors import record as _da_record, report as _da_report\n','            _da_record(self,now)\n','            data["diagnostic_advisors"]=_da_report(self)\n']:
+              assert after.count(line)==1
+              after=after.replace(line,'',1)
+          assert before==after
+          old=runpy.run_path(str(base/'tools/install-adaptive-preview.py'))
+          new=runpy.run_path('tools/install-adaptive-preview.py')
+          def stage(plan,d):
+              for f,raw,data in plan(d):
+                  assert f.read_bytes()==raw
+                  f.write_bytes(data)
+              assert not plan(d)
+          def normalized(s):
+              t=ast.parse(s)
+              nodes=[]
+              for n in t.body:
+                  if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='_WV_ADAPTIVE_REPORT_HTML':
+                      n.value=ast.Constant('<HTML>')
+                  if isinstance(n,ast.Expr) and isinstance(n.value,ast.Call) and isinstance(n.value.func,ast.Name) and n.value.func.id=='exec':
+                      a=n.value.args[0]
+                      if isinstance(a,ast.Call) and len(a.args)==3 and isinstance(a.args[1],ast.Constant):
+                          if a.args[1].value=='_hpi_diagnostic_advisors':
+                              # Remove its two preceding module-registration statements.
+                              nodes=nodes[:-2]
+                              continue
+                          if a.args[1].value=='_hpi_adaptive_runtime':
+                              a.args[0]=ast.Constant('<Runtime>')
+                  nodes.append(n)
+              t.body=nodes
+              return ast.dump(t)
+          with tempfile.TemporaryDirectory() as td:
+              d=p(td); (d/'HPi').mkdir()
+              shutil.copyfile('/tmp/diagnostic-stable/main.py',d/'main.py')
+              shutil.copyfile('tests/fixtures/HPi/GPIO.py',d/'HPi/GPIO.py')
+              stage(old['plan'],d)
+              b=(d/'main.py').read_text();g=(d/'HPi/GPIO.py').read_bytes()
+              plan=new['plan'](d)
+              assert len(plan)==1 and plan[0][0]==d/'main.py'
+              stage(new['plan'],d)
+              a=(d/'main.py').read_text()
+              assert normalized(a)==normalized(b)
+              assert (d/'HPi/GPIO.py').read_bytes()==g
+              line=next(l for l in a.splitlines() if l.startswith('_WV_ADAPTIVE_REPORT_HTML = '))
+              html=ast.literal_eval(line.split('=',1)[1].strip())
+              for ident in ['diagnostic-advisors','da-quality','da-defrost','da-frost','da-chart','da-csv']:
+                  assert html.count('id="'+ident+'"')==1
+              js=d/'report.js';js.write_text(html.split('<script>',1)[1].split('</script>',1)[0])
+              subprocess.run(['node','--check',str(js)],check=True)
+              print('PASS: upgrade, idempotence, unchanged control AST, JS syntax')
+          PY

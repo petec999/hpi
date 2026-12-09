@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from adaptive.energy import EnergyMonitor
+from adaptive.diagnostic_advisors import record as _da_record, report as _da_report
 from adaptive.regulator import Regulator, Sample, LEVELS, Learning, STOP_HYSTERESIS, HysteresisObserver, AdaptiveReport, NativeThresholds, RegisterWatch, DefrostTrace, HeaterCounter, OperationMonitor, PassiveInsights, ExperimentGuard, ContinuousTrial, CapacityLearning
 
 class SelectionBlocked(ValueError):
@@ -1175,6 +1176,7 @@ class Runtime:
             data["curve_advice"]=self.energy.curve_advice(self.curve_settings(), self.control)
             data["curve_comparison"]=self.energy.curve_comparison()
             data["curve_shadow_report"]=_ac04_report(self)
+            data["diagnostic_advisors"]=_da_report(self)
             data["operation_24h"]=self.operation.summary(time.time())
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
@@ -1807,6 +1809,7 @@ class Runtime:
             self.last_tick=now
             _ac03_observe(self,now)
             _ac04_record(self,now)
+            _da_record(self,now)
             try:
                 if self.insights.resource_due(now):
                     self.insights.resource(now,self.storage_diagnostics())

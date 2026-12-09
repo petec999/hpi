@@ -1009,6 +1009,70 @@ def curve_shadow_report_ui(html, report):
     html = once(html, '<p id="am-reason"', card+'<p id="am-reason"')
     return once(html,'function amPaint(a){',js+'\nfunction amPaint(a){\n ac04Live(a);')
 
+def diagnostic_advisors_ui(html):
+    if 'id="diagnostic-advisors"' in html:
+        return html
+    card = '''<article id="diagnostic-advisors"><h2>Data Quality · Defrost Advisor · Frost Advisor</h2>
+<p id="da-status" role="status">Oczekiwanie na dane.</p>
+<p><small>Obserwacja 24 h w RAM. Żadnych poleceń do pompy, bez dodatkowego RS485. Szacunkowe ciepło z istniejącego bilansu. Reset historii po restarcie.</small></p>
+<h3>Data Quality — jakość danych</h3><div class="scroll"><table id="da-quality"></table></div>
+<h3>Defrost Advisor — odbudowa i replay</h3><div class="scroll"><table id="da-defrost"></table></div>
+<p><small>Próg 0,2/0,4 K to rozstęp TWI przez pełne 5 min; powrót musi także zbliżyć się do bazy sprzed defrostu. Czas jest oszacowaniem próbkowanym, nie dokładną krawędzią. Przewaga nie dowodzi bezpiecznej redukcji ani oszczędności.</small></p>
+<h3>Frost Advisor — możliwa degradacja parownika</h3><div class="scroll"><table id="da-frost"></table></div>
+<p><small>Wymaga dopasowanych ciągłych okien, licznika energii, szacowanego ciepła i temperatury parowania. Sygnał nie dowodzi oblodzenia i nie prognozuje terminu odszraniania.</small></p>
+<h3>Przebieg TWO, TWI, zadana — ostatnie 2 h</h3><svg id="da-chart" viewBox="0 0 640 220" role="img" aria-label="Temperatury wody" style="width:100%;height:auto"></svg>
+<p><small>Granatowy: TWO, pomarańczowy: TWI, zielony: zadana. Luki pozostają puste.</small></p>
+<button type="button" id="da-csv">CSV — próbki i diagnozy</button></article>'''
+    js = '''let daData=null;
+const daNames={missing_or_stale_frames:"Brak lub stare ramki",duplicate_frames:"Powtórzone ramki",frame_skew:"Niespójne czasy ramek",refrigerant_unavailable:"Brak odczytu parowania",pending_or_target_mismatch:"Oczekujące polecenie lub niezgodność celu",invalid_measurement:"Niepoprawny pomiar",snapshot_unavailable:"Brak kompletnego odczytu",indoor_unconfirmed:"Niepotwierdzony komfort",meter_unconfirmed:"Brak świeżego licznika",counter_decreased:"Cofnięcie licznika",evaporator_degradation_candidate:"Możliwa degradacja parownika",two_low_cop_windows:"Dwa okna COP poniżej 2,2",observed_reduction:"Zaobserwowana redukcja",no_observed_reduction:"Brak zaobserwowanej redukcji",missing_baseline:"Brak bazy TWI",no_candidate:"Brak kandydata",censored:"Cykl otwarty lub przerwany"};
+const daNum=(v,k=1)=>Number.isFinite(v)?v.toFixed(k):"—";
+const daMin=v=>Number.isFinite(v)?(v/60).toFixed(1):"—";
+function daDraw(rows){
+ const svg=el("da-chart");svg.replaceChildren();
+ const a=rows.filter(x=>x.valid&&Number.isFinite(x.two)&&Number.isFinite(x.twi)&&Number.isFinite(x.target));
+ if(a.length<2)return;
+ const vals=a.flatMap(x=>[x.two,x.twi,x.target]), lo=Math.min(...vals)-1,hi=Math.max(...vals)+1;
+ const start=rows[0].at,end=rows[rows.length-1].at;if(!(end>start))return;
+ for(const [key,color] of [["two","#3b82f6"],["twi","#ea8c25"],["target","#16a34a"]]){
+  let path="",prev=null;
+  for(const x of rows){
+   if(!x.valid||!Number.isFinite(x[key])){prev=null;continue;}
+   const cx=35+590*(x.at-start)/(end-start),cy=190-165*(x[key]-lo)/(hi-lo);
+   path+=(prev!==null&&x.at-prev>0&&x.at-prev<=70?" L ":" M ")+cx.toFixed(2)+" "+cy.toFixed(2);prev=x.at;
+  }
+  const p=document.createElementNS("http://www.w3.org/2000/svg","path");p.setAttribute("d",path);p.setAttribute("stroke",color);p.setAttribute("fill","none");p.setAttribute("stroke-width","2");svg.append(p);
+ }
+}
+function daPaint(d){
+ daData=d&&d.available?d:null;
+ el("da-csv").disabled=!daData;
+ if(!daData){el("da-status").textContent="Brak danych diagnostycznych.";daDraw([]);table("da-quality",["Kontrola","Liczba"],[]);table("da-defrost",["Defrost","Stan"],[]);table("da-frost",["Czas","Sygnał"],[]);return;}
+ const q=d.quality||{},latest=d.latest||{};
+ el("da-status").textContent="Próbki: "+d.samples+" · poprawne ramki: "+q.valid_samples+" · luki: "+q.gaps+" · wiek: "+daNum(d.current_age_s)+" s · "+(d.latest?"ostatnia faza: "+latest.phase:"brak świeżej próbki");
+ table("da-quality",["Kontrola","Liczba próbek"],Object.entries(q.counts||{}).map(([k,v])=>[daNames[k]||k,v]));
+ table("da-defrost",["Koniec defrostu","Cykl","Czas TWO / TWI (min)","Nadwyżka K·min","Replay (K / tolerancja)","Wyprzedzenie (min)"],(d.defrost||[]).slice().reverse().flatMap(c=>(c.candidates||[]).map(r=>[dt(c.defrost_end),c.closed?"zamknięty":"otwarty/przerwany",daMin(c.two_recovered_seconds)+" / "+daMin(c.twi_recovered_seconds),daNum(c.overshoot_k_minutes),r.span_k+" / "+r.baseline_tolerance_k+": "+(daNames[r.status]||r.status),daMin(r.lead_seconds)])));
+ const f=d.frost||{};
+ table("da-frost",["Czas","Sygnał / okno","COP","COP odniesienia","Wzrost podejścia (K)"],(f.events||[]).slice().reverse().map(x=>[dt(x.at),daNames[x.kind]||x.kind,daNum(x.cop,2),daNum(x.cop_reference,2),daNum(x.approach_rise_k)]).concat((f.windows||[]).slice(-12).reverse().map(x=>[dt(x.at),"Okno "+daMin(x.seconds)+" min · "+daNum(x.fact,0)+" Hz",daNum(x.cop,2),"—",daNum(x.approach)])));
+ daDraw(d.chart||[]);
+}
+function daDownload(){
+ if(!daData)return;
+ const rows=[["kind","time_utc","data_json"]];
+ for(const r of daData.chart||[])rows.push(["sample",new Date(r.at*1000).toISOString(),JSON.stringify(r)]);
+ for(const r of daData.defrost||[])rows.push(["defrost",new Date(r.defrost_end*1000).toISOString(),JSON.stringify(r)]);
+ for(const r of (daData.frost||{}).windows||[])rows.push(["frost_window",new Date(r.at*1000).toISOString(),JSON.stringify(r)]);
+ for(const r of (daData.frost||{}).events||[])rows.push(["frost_event",new Date(r.at*1000).toISOString(),JSON.stringify(r)]);
+ rows.push(["quality","",JSON.stringify(daData.quality)]);
+ const csv=rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(";")).join("\\n");
+ const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+ const a=document.createElement("a");a.href=url;a.download="haierpi-diagnostic-advisors.csv";a.click();URL.revokeObjectURL(url);
+}
+el("da-csv").addEventListener("click",daDownload);
+'''
+    html=once(html,'<article id="curve-advice">',card+'<article id="curve-advice">')
+    return once(html,'function paint(d){',js+'\nfunction paint(d){\ndaPaint(d.diagnostic_advisors);')
+
+
 def decision_diagnostics_api(source):
     old='    configure_binary_sensor("Heater", st(\'heater\'), "HaierPi_Heater")'
     if '"HaierPi_AdaptiveDecisionReason"' not in source:
@@ -1049,6 +1113,8 @@ el("heater-auto-summary").textContent=heaterEvents.length?"W zachowanej historii
 table("heater-auto-watch",["Czas","Zdarzenie","Odczyt i propozycja"],heaterEvents.slice().reverse().map(e=>[dt(e.at),heaterKinds[e.kind],e.detail]));
 const hc=d.heater_counter;''')
         html=curve_shadow_report_ui(adaptive_labels(html, name=="_WV_ADAPTIVE_REPORT_HTML"), name=="_WV_ADAPTIVE_REPORT_HTML")
+        if name=="_WV_ADAPTIVE_REPORT_HTML":
+            html=diagnostic_advisors_ui(html)
         source=once(source,line,name+" = "+repr(html))
     return source
 
@@ -1073,8 +1139,10 @@ def learning_block():
     archive=(ROOT/"adaptive/curve_archive.py").read_text(encoding="utf-8").replace("from adaptive.curve_advisor import", "from _hpi_curve_advisor import")
     energy=energy.replace("from adaptive.curve_comparison import", "from _hpi_curve_comparison import").replace("from adaptive.curve_archive import", "from _hpi_curve_archive import")
     runtime=(ROOT/"adaptive/live_runtime.py").read_text(encoding="utf-8").replace("from adaptive.regulator import","from _hpi_adaptive_policy import").replace("from adaptive.energy import","from _hpi_adaptive_energy import")
+    diagnostics=(ROOT/"adaptive/diagnostic_advisors.py").read_text(encoding="utf-8")
+    runtime=runtime.replace("from adaptive.diagnostic_advisors import","from _hpi_diagnostic_advisors import")
     block=MARK+"\nimport sys as _am_sys, types as _am_types\n"
-    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_curve_advisor",advisor),("_hpi_curve_comparison",comparison),("_hpi_curve_archive",archive),("_hpi_adaptive_energy",energy),("_hpi_adaptive_runtime",runtime)):
+    for name,code in (("_hpi_adaptive_policy",policy),("_hpi_curve_advisor",advisor),("_hpi_curve_comparison",comparison),("_hpi_curve_archive",archive),("_hpi_adaptive_energy",energy),("_hpi_diagnostic_advisors",diagnostics),("_hpi_adaptive_runtime",runtime)):
         block+=f'_am_module = _am_types.ModuleType({name!r})\n_am_sys.modules[{name!r}] = _am_module\nexec(compile({code!r}, {name!r}, "exec"), _am_module.__dict__)\n'
     block+='_am = _am_module.Runtime(globals(), learning_path="/opt/haier/.adaptive-learning-two-v3.json")\n# HOME-IOT ADAPTIVE MODULATION END'
     return block
