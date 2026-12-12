@@ -76,5 +76,73 @@ class ComfortShadowTests(unittest.TestCase):
         self.assert_hold(rows, "wrong_owner")
 
 
+
+class EventSensitivityTests(unittest.TestCase):
+    def event_rows(self):
+        rows = windows()
+        for r in rows:
+            r.update(room_confirmed=False, room_event_driven=True,
+                     room_available=True, room_source_continuous=True,
+                     room_report_basis="recorder_state_change",
+                     room_report_at=0, room_report_value=19.1)
+        return rows
+
+    def test_provisional_is_not_strict_and_input_is_unchanged(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        rows = self.event_rows()
+        result = evaluate_event_sensitivity(rows, 3600, 40)
+        self.assertEqual(result["strict"]["status"], "hold")
+        for v in result["event_variants"]:
+            self.assertEqual(v["status"], "provisional_review")
+            self.assertEqual(v["hypothetical_curve_c"], 32.)
+            self.assertIsNone(v["candidate_curve_c"])
+            self.assertIs(v["write_authorized"], False)
+        self.assertTrue(all(r["room_confirmed"] is False for r in rows))
+
+    def test_provisional_respects_other_safety_flags(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        for flag in REQUIRED:
+            if flag == "room_confirmed":
+                continue
+            rows = self.event_rows()
+            rows[5][flag] = False
+            result = evaluate_event_sensitivity(rows, 3600, 40)
+            self.assertTrue(all(v["status"] == "hold" for v in result["event_variants"]))
+
+    def test_unavailable_unknown_source_or_sibling_report(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        for key, value in (("room_available", False),
+                           ("room_source_continuous", None),
+                           ("room_event_driven", False),
+                           ("room_report_basis", "sibling_report")):
+            rows = self.event_rows()
+            rows[4][key] = value
+            result = evaluate_event_sensitivity(rows, 3600, 40)
+            self.assertTrue(all(v["status"] == "hold" for v in result["event_variants"]))
+
+    def test_report_age_sensitivity(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        rows = self.event_rows()
+        for r in rows:
+            r["room_report_at"] = -5000
+        variants = evaluate_event_sensitivity(rows, 3600, 40)["event_variants"]
+        self.assertEqual(variants[0]["status"], "hold")
+        self.assertEqual(variants[1]["status"], "provisional_review")
+
+    def test_future_or_inconsistent_report(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        for key, value in (("room_report_at", 100000), ("room_report_value", 20.3)):
+            rows = self.event_rows()
+            rows[4][key] = value
+            result = evaluate_event_sensitivity(rows, 3600, 40)
+            self.assertTrue(all(v["status"] == "hold" for v in result["event_variants"]))
+
+    def test_strict_still_works(self):
+        from adaptive.comfort_curve_shadow import evaluate_event_sensitivity
+        result = evaluate_event_sensitivity(windows(), 3600, 40)
+        self.assertEqual(result["strict"]["status"], "review_only")
+        self.assertTrue(all(v["status"] == "strict_review" for v in result["event_variants"]))
+
+
 if __name__ == "__main__":
     unittest.main()
