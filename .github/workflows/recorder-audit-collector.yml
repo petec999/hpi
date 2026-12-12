@@ -1,0 +1,27 @@
+name: Offline Recorder collector integration
+on:
+  push:
+    branches: [integration/recorder-audit-comfort-shadow]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.11']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline quality and shadow regression tests
+        run: |
+          python -m unittest discover -s tests -p test_recorder_quality.py -v
+          python -m unittest discover -s tests -p test_recorder_collector.py -v
+          python -m unittest discover -s tests -p test_adaptive_comfort_curve_shadow.py -v
