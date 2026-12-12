@@ -88,3 +88,73 @@ def evaluate(rows, now, upper_limit_c):
                   offset_k=MAX_CORRECTION_K, windows=WINDOWS,
                   trend_k_h=round(trend, 3), reached_windows=reached,
                   weather_compensation_calibrated=False)
+
+
+
+# Shadow sensitivity only. These are research bounds, not active freshness
+# thresholds or proof that a silent battery sensor is still connected.
+EVENT_AGE_LIMITS_S = (7200, 21600)
+EVENT_REPORT_BASES = ("ha_last_reported", "recorder_state_change")
+
+
+def _event_row(row, limit):
+    if row.get("room_confirmed") is True:
+        return dict(row), False, None
+    if row.get("room_event_driven") is not True:
+        return None, False, "event_reporting_unconfirmed"
+    if row.get("room_available") is not True or row.get("room_source_continuous") is not True:
+        return None, False, "room_availability_or_continuity_unconfirmed"
+    if row.get("room_report_basis") not in EVENT_REPORT_BASES:
+        return None, False, "original_report_unconfirmed"
+    stamp, value, at, room = (row.get(k) for k in
+                              ("room_report_at", "room_report_value", "at", "room"))
+    if not all(numeric(v) for v in (stamp, value, at, room)):
+        return None, False, "invalid_event_evidence"
+    if not 0 <= at-stamp <= limit or abs(value-room) > 0.1:
+        return None, False, "event_too_old_or_inconsistent"
+    # Private copy for a counterfactual evaluator only. This never updates
+    # upstream quality flags, the actual comfort guard, or the input rows.
+    copy = dict(row, room_confirmed=True)
+    return copy, True, None
+
+
+def evaluate_event_sensitivity(rows, now, upper_limit_c):
+    """Report strict and explicitly provisional held-state comparisons.
+
+    The caller must supply real, non-restored report/state-change timestamps
+    with the corresponding temperature, and positively establish continuity
+    of the sensor source. HA polling, sibling reports and repeated statistics
+    do not reset the temperature timestamp. Unchanged temperatures alone
+    establish neither disconnection nor continued availability.
+    """
+    strict = evaluate(rows, now, upper_limit_c)
+    variants = []
+    for limit in EVENT_AGE_LIMITS_S:
+        item = dict(max_report_age_s=limit, status="hold",
+                    reason="insufficient_history", provisional_windows=0,
+                    hypothetical_curve_c=None, candidate_curve_c=None,
+                    diagnostic_only=True, write_authorized=False)
+        if isinstance(rows, (list, tuple)) and len(rows) >= WINDOWS:
+            w = rows[-WINDOWS:]
+            if not all(isinstance(r, dict) for r in w):
+                item["reason"] = "invalid_window"
+            else:
+                copies = []
+                for row in w:
+                    copy, provisional, error = _event_row(row, limit)
+                    if error:
+                        item["reason"] = error
+                        break
+                    copies.append(copy)
+                    item["provisional_windows"] += int(provisional)
+                else:
+                    outcome = evaluate(copies, now, upper_limit_c)
+                    item["reason"] = outcome["reason"]
+                    if outcome["status"] == "review_only":
+                        item.update(
+                            status=("provisional_review" if item["provisional_windows"]
+                                    else "strict_review"),
+                            hypothetical_curve_c=outcome["candidate_curve_c"])
+        variants.append(item)
+    return dict(version="0.2", diagnostic_only=True, write_authorized=False,
+                strict=strict, event_variants=variants)
