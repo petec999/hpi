@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "description": "CurveBandShadow: all validated configured bands; read-only frame gate audit v0.1. No actuator changes, no age/gap relaxation.",
+  "main_sha256": "ffd63cddc67273b750b219431d14ef4bd7a9aa833638a3bcbbd33861d8bfb3f6",
+  "modules": [
+    {
+      "name": "_hpi_adaptive_runtime",
+      "old_sha256": "4b7c4599b3200f7deccef3c8caa7f1a7b67b879cf7a9950c50b7d0c99c53a78d",
+      "new_sha256": "54a5482827c09882fa1cc459df5b4c023247a774735ea86f4aa240ce27f0a07d"
+    },
+    {
+      "name": "_hpi_diagnostic_advisors",
+      "old_sha256": "7e81d03eabc79ef8ecf8284c9ec5e75f1a3e728914907a9762de60a0c559f6a0",
+      "new_sha256": "f3bce58a29b4ad3dc2885239b8cdc47d6629a7d470bfe7549fba8de7a0f86fd4"
+    }
+  ]
+}

@@ -1,0 +1,2750 @@
+"""Conservative opt-in integration with Stable. No changes to heat demand or setpoints."""
+import threading
+import time
+import math
+import json
+import os
+import tempfile
+from pathlib import Path
+from _hpi_adaptive_energy import EnergyMonitor
+from _hpi_diagnostic_advisors import record as _da_record, report as _da_report
+from _hpi_diagnostic_advisors import frame_audit_view as _da_frame_audit_view
+from _hpi_unified_history import project as _unified_build, record as _uh_record, report as _uh_report
+from _hpi_unified_up_recheck import apply as _uur_apply
+from _hpi_adaptive_policy import Regulator, Sample, LEVELS, Learning, STOP_HYSTERESIS, HysteresisObserver, AdaptiveReport, NativeThresholds, RegisterWatch, DefrostTrace, HeaterCounter, OperationMonitor, PassiveInsights, ExperimentGuard, ContinuousTrial, CapacityLearning
+
+class SelectionBlocked(ValueError):
+    """Safe, fixed activation reason exposed to authenticated UI."""
+
+class InactiveCircuit(SelectionBlocked):
+    """Fresh pump data confirms that CO is switched off and no circuit is active."""
+
+class HeaterReductionWatch:
+    """Record Auto decisions made during a sustained CO heater request."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start = self.last = self.context = None
+        self.announced = False
+        self.last_proposal = None
+
+    def observe(self, report, sample, frame_at, decision, water_gap, water_minutes, trend_band):
+        if sample.target - sample.supply_temp < water_gap:
+            self.reset()
+            return
+        context = (sample.target, water_gap, water_minutes)
+        if self.context != context or not 0 <= frame_at - self.last <= 65:
+            self.reset()
+            self.start = frame_at
+            self.context = context
+        self.last = frame_at
+        minutes = (frame_at - self.start) / 60
+        if minutes < water_minutes or decision is None or decision.supply_trend is None:
+            return
+        # The regulator reports the slope of target minus supply.
+        supply_rise = -decision.supply_trend
+        if supply_rise > trend_band:
+            self.last_proposal = None
+            return
+        readings = (f"A4A i niedobór przez {minutes:.0f} min CO. "
+                    f"Zasilanie {sample.supply_temp:g}°C, zadana {sample.target:g}°C, "
+                    f"trend {supply_rise:+.2f} K/min, Fact/Fset {sample.hz:g}/{sample.requested_hz:g} Hz.")
+        if not self.announced:
+            report.event("heater_co_shortfall", "auto", readings)
+            self.announced = True
+        if decision.reason not in ("reduce before overshoot", "probe lower capacity"):
+            self.last_proposal = None
+            return
+        proposal = (decision.current, decision.proposed, decision.risk)
+        if proposal != self.last_proposal:
+            def label(index):
+                mode, limited = LEVELS[index]
+                return mode.capitalize() + (" + FLimit" if limited else " / FLimit OFF")
+            stop = decision.risk == "cycling_risk"
+            reason = "Ochrona przed STOP" if stop else "Redukcja proponowana przez Auto"
+            detail = f"{reason}: {label(decision.current)} → {label(decision.proposed)}. {readings}"
+            report.event("heater_stop_reduction" if stop else "heater_reduction", "auto", detail)
+            self.last_proposal = proposal
+
+class CapacityResponse:
+    """Follow an acknowledged Auto increase through two observation deadlines."""
+    def __init__(self):
+        self.pending=None
+        self.active=[]
+
+    @staticmethod
+    def readings(sample,power):
+        if sample is None:
+            return {}
+        return {"fact_hz":sample.hz,"fset_hz":sample.requested_hz,"two_c":sample.supply_temp,
+                "target_c":sample.target,"two_minus_target_k":round(sample.supply_temp-sample.target,2),
+                "power_kw":power}
+
+    def issue(self,issued,before,requested,power,increase):
+        for row in self.active:
+            row["flags"].add("another_command")
+        self.pending=(issued,before,requested,power) if increase else None
+
+    @staticmethod
+    def emit(report,row,stage,now,values):
+        data=dict(values,id=row["id"],stage=stage,elapsed_s=round(now-row["start"],1),
+                  flags=sorted(row["flags"]),before=row["before"],after=row["after"])
+        report.event("capacity_response","auto",json.dumps(data,separators=(",",":"),allow_nan=False),
+                     wall=row["wall"]+now-row["start"])
+
+    def confirm(self,report,issued,now,sample):
+        proposal,self.pending=self.pending,None
+        if proposal is None or proposal[0]!=issued:
+            return
+        _,before,requested,power=proposal
+        if requested!=(sample.mode,sample.relay):
+            return
+        label=lambda s:s.mode+(" + FLimit" if s.relay else " / OFF")
+        row={"id":str(time.time_ns()),"start":now,"wall":time.time(),"last":now,"next":300,
+             "target":before.target,"setting":requested,"flags":set(),
+             "before":label(before),"after":label(sample)}
+        self.emit(report,row,"before",issued,self.readings(before,power))
+        self.active.append(row)
+
+    def observe(self,report,now,sample,power,owner,frame_at):
+        for row in self.active[:]:
+            flags=row["flags"]
+            if owner!="auto":
+                flags.add("owner_changed")
+            if sample is None or now-row["last"]>65:
+                flags.add("telemetry_gap")
+            row["last"]=now
+            if sample is not None:
+                if sample.defrost:
+                    flags.add("defrost")
+                if not sample.defrost and min(sample.hz,sample.requested_hz)==0:
+                    flags.add("compressor_stop")
+                if sample.dhw or sample.error or sample.override or not sample.heating:
+                    flags.add("outside_normal_heating")
+                if abs(sample.target-row["target"])>.25:
+                    flags.add("target_changed")
+                if (sample.mode,sample.relay)!=row["setting"]:
+                    flags.add("setting_changed")
+            while now>=row["start"]+row["next"]:
+                due=row["start"]+row["next"]
+                ready=sample is not None and frame_at is not None and frame_at>=due
+                if not ready and now-due<60:
+                    break
+                valid=ready and now-due<=60
+                if not valid:
+                    flags.add("missing_checkpoint")
+                self.emit(report,row,"+5min" if row["next"]==300 else "+15min",
+                          now,self.readings(sample,power) if valid else {})
+                if row["next"]==900:
+                    self.active.remove(row)
+                    break
+                row["next"]=900
+
+
+def summarize_capacity_effects(records):
+    """Describe sampled response to acknowledged increases; never tune policy.
+
+    Compare the pre-command reading with the existing +5/+15 min checkpoints.
+    A checkpoint is not a continuous window or a causal estimate. Flags, a
+    changed target, missing samples or ambiguous IDs invalidate classification.
+    """
+    stages = {"before", "+5min", "+15min"}
+    groups = {}
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        ident, stage = row.get("id"), row.get("stage")
+        if not isinstance(ident, str) or not ident or not isinstance(stage, str) or stage not in stages:
+            continue
+        groups.setdefault(ident, {}).setdefault(stage, []).append(row)
+
+    def number(row, key):
+        value = row.get(key)
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+
+    def delta(a, b, key):
+        x, y = number(a, key), number(b, key)
+        return round(y - x, 3) if x is not None and y is not None else None
+
+    def gap(row):
+        two, target = number(row, "two_c"), number(row, "target_c")
+        return round(two - target, 3) if two is not None and target is not None else None
+
+    def flags(row):
+        value = row.get("flags")
+        return set(value) if isinstance(value, list) and all(isinstance(v, str) for v in value) else {"invalid_flags"}
+
+    def configuration_kind(before, after):
+        for mode in ("quiet", "eco", "turbo"):
+            if before == mode + " + FLimit" and after == mode + " / OFF":
+                return "flimit_removed"
+        if isinstance(before, str) and isinstance(after, str) and before.split()[0:1] != after.split()[0:1]:
+            return "preset_change"
+        return "other"
+
+    result = []
+    for ident, group in groups.items():
+        baselines = group.get("before", [])
+        prior_issues = set()
+        for stage, due in (("+5min", 300), ("+15min", 900)):
+            checkpoints = group.get(stage, [])
+            if not checkpoints:
+                continue
+            b, c = (baselines[0] if len(baselines) == 1 else {}), checkpoints[0]
+            issues = flags(b) | flags(c)
+            if len(baselines) != 1 or len(checkpoints) != 1:
+                issues.add("ambiguous_or_missing_sample")
+            if any(not isinstance(c.get(k), str) or not c[k] or c[k] != b.get(k) for k in ("before", "after")):
+                issues.add("configuration_mismatch")
+            elapsed = number(c, "elapsed_s")
+            if elapsed is None or not due <= elapsed <= due + 60:
+                issues.add("outside_checkpoint_window")
+            target_change = delta(b, c, "target_c")
+            if target_change is None or abs(target_change) > .25:
+                issues.add("target_changed_or_missing")
+            fact, fset = delta(b, c, "fact_hz"), delta(b, c, "fset_hz")
+            g0, g1 = gap(b), gap(c)
+            gap_change = None if g0 is None or g1 is None else round(g1 - g0, 3)
+            if fact is None or fset is None or gap_change is None or any(
+                number(row, key) is None or number(row, key) <= 0
+                for row in (b, c) for key in ("fact_hz", "fset_hz")
+            ):
+                issues.add("invalid_or_missing_readings")
+            # A prior contaminated checkpoint also invalidates the longer window.
+            if stage == "+15min":
+                earlier = group.get("+5min", [])
+                if len(earlier) != 1:
+                    issues.add("missing_or_ambiguous_5min")
+                else:
+                    issues.update(prior_issues)
+            if stage == "+5min":
+                prior_issues = set(issues)
+            response = water = "inconclusive"
+            if not issues:
+                if fact >= 5:
+                    response = "fact_increased"
+                elif fset >= 5:
+                    response = "requested_increase_without_fact_rise"
+                elif fact <= -5:
+                    response = "fact_decreased"
+                else:
+                    response = "no_fact_rise_at_checkpoint"
+                if g0 >= -.25:
+                    water = "new_deficit" if g1 < -.25 else "no_initial_deficit"
+                elif g1 >= -.25:
+                    water = "within_target_tolerance"
+                elif gap_change >= .3:
+                    water = "deficit_reduced"
+                elif gap_change <= -.3:
+                    water = "deficit_worsened"
+                else:
+                    water = "deficit_persists"
+            result.append({"id": ident, "stage": stage, "at": number(c, "at"),
+                           "before": c.get("before"), "after": c.get("after"),
+                           "change_kind": configuration_kind(c.get("before"), c.get("after")),
+                           "flags": sorted(issues), "response": response, "water": water,
+                           "delta_fact_hz": fact, "delta_fset_hz": fset,
+                           "delta_power_kw": delta(b, c, "power_kw"),
+                           "gap_before_k": g0, "gap_after_k": g1, "delta_gap_k": gap_change})
+    return result
+
+
+class Runtime:
+    OWNER_NAMES={"auto":"Auto","legacy":"standardowa automatyka HaierPi","manual":"sterowanie ręczne",
+                 "shadow":"obserwacja","experiment":"test aktywny"}
+    RISK_NAMES={"paused":"Oczekiwanie","balanced":"Stabilizacja lub obserwacja","shortfall":"Ryzyko niedogrzania wody",
+                "surplus":"Nadwyżka ciepła","efficiency_probe":"Próba pracy na niższej mocy",
+                "cycling_risk":"Ryzyko zatrzymania sprężarki","cycling_risk_at_minimum":"Ryzyko zatrzymania przy najniższym ustawieniu",
+                "surplus_at_minimum":"Nadwyżka ciepła przy najniższym ustawieniu"}
+    CAPACITY_NAMES={"unavailable":"Brak danych do oceny ogrzewania","idle":"Postój sprężarki",
+                    "transition":"Rozruch lub zmiana obrotów","unknown_limit":"Nieznana częstotliwość odniesienia",
+                    "modulating_sufficient":"Sprężarka moduluje · odchylenie poniżej progu niedoboru",
+                    "modulating_shortfall":"Sprężarka moduluje · zasilanie za chłodne",
+                    "limited_sufficient":"Przy częstotliwości odniesienia · odchylenie poniżej progu niedoboru",
+                    "limited_shortfall":"Przy częstotliwości odniesienia · zasilanie za chłodne"}
+    MAX_AGE=60
+    PERIOD=30
+    EXPERIMENT_LEVELS=(("eco",False),("quiet",False),("quiet",True),("eco",True),("turbo",True),("turbo",False))
+    EXPERIMENT_CYCLES=3
+    # Up to 36 retained windows, including sensor IDs, and six summaries.
+    EXPERIMENT_MAX_BYTES=128*1024
+    SIZES={"R101":6,"R141":16,"R201":1,"R241":22}
+    def __init__(self,g,learning_path=None):
+        self.g=g
+        self.lock=threading.RLock()
+        self.serial_lock=threading.RLock()
+        self.frames_lock=threading.Lock()
+        self.frames={}
+        self.control="legacy"
+        self.resume_path=Path(learning_path).with_name(".adaptive-owner-v1") if learning_path else None
+        self.resume_requested=False
+        self.resume_mode=None
+        self.resume_error=None
+        self.load_owner()
+        self.reg=Regulator()
+        self.learning=Learning(learning_path,g.get("logging"))
+        self.capacity_response=CapacityResponse()
+        self.heater_reductions=HeaterReductionWatch()
+        self.reason_published={}
+        self.capacity_learning=CapacityLearning(Path(learning_path).with_name(".adaptive-capacity-v1.json") if learning_path else None)
+        self.learning_before=None
+        observer_path=Path(learning_path).with_name(".adaptive-hysteresis-v1.json") if learning_path else None
+        self.observer=HysteresisObserver(observer_path,g.get("logging"))
+        self.report=AdaptiveReport(Path(learning_path).with_name(".adaptive-report-v1.json") if learning_path else None)
+        self.operation=OperationMonitor(Path(learning_path).with_name(".adaptive-operation-v1.json") if learning_path else None)
+        self.learning.on_record=self.report.learned
+        self.thresholds=NativeThresholds(Path(learning_path).with_name(".adaptive-thresholds-v1.json") if learning_path else None)
+        self.register_watch=RegisterWatch(Path(learning_path).with_name(".adaptive-register-watch-v1.json") if learning_path else None)
+        self.defrost_trace=DefrostTrace(Path(learning_path).with_name(".adaptive-defrost-trace-v1.json") if learning_path else None)
+        self.heater_counter=HeaterCounter(Path(learning_path).with_name(".adaptive-heater-counter-v1.json") if learning_path else None)
+        # Prior experimental ON marker is diagnostic only after retirement.
+        self.heater_marker=Path(learning_path).with_name(".adaptive-heater-owned-v1") if learning_path else None
+        self.insights=PassiveInsights()
+        self.energy=EnergyMonitor(g,Path(learning_path).with_name('.adaptive-energy-config-v1.json') if learning_path else None)
+        self.observer_frames=None
+        self.experiment_counts_saved=[0]*len(self.EXPERIMENT_LEVELS)
+        self.experiment_metrics=[[] for _ in self.EXPERIMENT_LEVELS]
+        self.experiment_watermark=0
+        self.experiment_since=None
+        self.experiment_idle=None
+        self.experiment_initial=None
+        self.experiment_path=Path(learning_path).with_name(".adaptive-experiment-v1.json") if learning_path else None
+        self.experiment_saved=False
+        self.experiment_error=None
+        self.experiment_guard_path=Path(learning_path).with_name('.adaptive-experiment-guard-v1.json') if learning_path else None
+        self.experiment_guard_error=None
+        self.experiment_guard=ExperimentGuard()
+        self.experiment_deferred=[None]*len(self.EXPERIMENT_LEVELS)
+        self.experiment_recovering=False
+        self.continuous_trial=ContinuousTrial(duration=1800)
+        self.experiment_continuous=[None]*len(self.EXPERIMENT_LEVELS)
+        self.experiment_windows=[[] for _ in self.EXPERIMENT_LEVELS]
+        self.load_experiment_guard()
+        self.load_experiment()
+        if self.resume_mode=="experiment" and (not self.experiment_saved or self.experiment_error):
+            self.resume_requested=False
+            self.resume_mode=None
+        self.partial_saved=self.continuous_trial.checkpoint()
+        self.partial_saved_at=None
+        self.last_tick=0
+        self.pending=None
+        self.status={"reason":"Waiting for valid boot telemetry" if self.resume_requested else "Legacy/Manual; no adaptive writes",
+                     "reason_pl":"Po uruchomieniu czekam na świeże pomiary pompy" if self.resume_requested else "Adaptive nie steruje teraz pompą","risk":"paused"}
+        self.fault=None
+        self.invalid_since=None
+        self.ready_log_frames=None
+        self.ready_log_count=0
+        self.idle_frame=None
+
+    def load_experiment(self):
+        # Checkpoint is not an actuator owner. Boot always follows load_owner.
+        if self.experiment_path is None:
+            return
+        try:
+            if self.experiment_path.is_symlink() or self.experiment_path.stat().st_size>self.EXPERIMENT_MAX_BYTES:
+                raise ValueError("invalid experiment checkpoint")
+            data=json.loads(self.experiment_path.read_text(encoding="utf-8"))
+            if not isinstance(data,dict) or data.get("schema")!=1 or "session" not in data:
+                raise ValueError("invalid experiment schema")
+            session=data["session"]
+            if session is None:
+                return
+            since,initial=session["since"],session["initial"]
+            if (type(since) not in (int,float) or not math.isfinite(since) or not 0<since<=time.time()+60
+                    or not isinstance(initial,list) or len(initial)!=2 or initial[0] not in ("eco","quiet","turbo")
+                    or type(initial[1]) is not bool):
+                raise ValueError("invalid experiment session")
+            counts=session.get("counts",[0]*len(self.EXPERIMENT_LEVELS))
+            watermark=session.get("watermark",0)
+            if (not isinstance(counts,list) or len(counts)!=len(self.EXPERIMENT_LEVELS)
+                    or any(type(n) is not int or not 0<=n<=self.EXPERIMENT_CYCLES for n in counts)
+                    or type(watermark) not in (int,float) or not math.isfinite(watermark) or watermark<0):
+                raise ValueError("invalid experiment progress")
+            metrics=session.get("metrics",[[] for _ in self.EXPERIMENT_LEVELS])
+            if not isinstance(metrics,list) or len(metrics)!=len(self.EXPERIMENT_LEVELS) or any(not isinstance(g,list) or len(g)>self.EXPERIMENT_CYCLES or any(not isinstance(x,list) or len(x)!=5 or any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in x) or x[0] is None for x in g) for g in metrics):
+                raise ValueError("invalid experiment metrics")
+            self.load_experiment_guard_state(session)
+            self.experiment_metrics=metrics
+            self.experiment_counts_saved=counts
+            self.experiment_watermark=watermark
+            self.experiment_since=since
+            self.experiment_initial=tuple(initial)
+            self.experiment_saved=not session.get("finished",False)
+            if self.experiment_saved and getattr(self,"resume_mode",None)=="experiment":
+                self.continuous_trial.restore(session.get("partial_window"))
+                record=self.continuous_trial.resume_record
+                if record is not None:
+                    group=self.experiment_windows[self.EXPERIMENT_LEVELS.index(tuple(record["context"]))]
+                    if record["start"]<since or record["last"]>time.time()+60 or (group and group[-1]["stop"]>record["start"]):
+                        self.continuous_trial.reset("invalid_restart_checkpoint")
+        except FileNotFoundError:
+            pass
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            self.experiment_error="Nie można odczytać zapisu eksperymentu"
+
+    def persist_experiment(self,session):
+        if session is not None and session.get('since')==self.experiment_since:
+            session=dict(session,guard_reference=getattr(getattr(self,'experiment_guard',None),'reference',None),
+                         deferred=getattr(self,'experiment_deferred',[None]*len(self.EXPERIMENT_LEVELS)),
+                         recovering=bool(getattr(self,'experiment_recovering',False)),
+                         continuous=getattr(self,"experiment_continuous",[None]*len(self.EXPERIMENT_LEVELS)),
+                         windows=getattr(self,"experiment_windows",[[] for _ in self.EXPERIMENT_LEVELS]),
+                         partial_window=self.continuous_trial.checkpoint() if getattr(self,"control",None)=="experiment" or getattr(self,"resume_requested",False) and getattr(self,"resume_mode",None)=="experiment" else None)
+        temp=None
+        try:
+            if self.experiment_path is not None:
+                if self.experiment_path.is_symlink():
+                    raise ValueError("invalid experiment path")
+                fd,temp=tempfile.mkstemp(prefix=".experiment-",dir=self.experiment_path.parent)
+                with os.fdopen(fd,"w",encoding="utf-8") as stream:
+                    json.dump({"schema":1,"session":session},stream,allow_nan=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp,self.experiment_path)
+                temp=None
+                fd=os.open(str(self.experiment_path.parent),os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self.experiment_saved=session is not None
+            self.experiment_error=None
+            self.partial_saved=session.get("partial_window") if session else None
+            self.partial_saved_at=time.monotonic()
+        except (OSError,ValueError,TypeError):
+            self.experiment_error="Nie można zapisać stanu eksperymentu"
+            raise SelectionBlocked(self.experiment_error) from None
+        finally:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+
+    def load_experiment_guard(self):
+        if self.experiment_guard_path is None:
+            return
+        try:
+            p=self.experiment_guard_path
+            if p.is_symlink() or p.stat().st_size>2048:
+                raise ValueError("Invalid guard settings file")
+            self.experiment_guard=ExperimentGuard(json.loads(p.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+        except (OSError,ValueError,TypeError):
+            self.experiment_guard_error="Błąd ustawień ochrony; użyto bezpiecznych wartości domyślnych"
+
+    def guard_settings(self):
+        return dict(self.experiment_guard.cfg)
+
+    def save_experiment_guard(self,value,expected):
+        value=ExperimentGuard.validate(value)
+        expected=ExperimentGuard.validate(expected)
+        with self.lock:
+            if self.pending is not None or self.control=="experiment" or self.guard_settings()!=expected:
+                raise SelectionBlocked("Zatrzymaj test, odśwież ustawienia i spróbuj ponownie")
+            if value==expected:
+                return
+            temp=None
+            try:
+                p=self.experiment_guard_path
+                if p is not None:
+                    if p.is_symlink():
+                        raise ValueError("Invalid guard settings path")
+                    fd,temp=tempfile.mkstemp(prefix=".experiment-guard-",dir=p.parent)
+                    with os.fdopen(fd,"w",encoding="utf-8") as f:
+                        json.dump(value,f,allow_nan=False)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(temp,p)
+                    temp=None
+                self.experiment_guard.cfg=value
+                self.experiment_guard.reset()
+                self.experiment_guard_error=None
+            except (OSError,ValueError):
+                self.experiment_guard_error="Nie można zapisać ustawień ochrony"
+                raise SelectionBlocked(self.experiment_guard_error) from None
+            finally:
+                if temp is not None:
+                    try: os.unlink(temp)
+                    except OSError: pass
+
+    def load_experiment_guard_state(self,session):
+        # Older checkpoints contain no guard metadata.
+        ref=session.get("guard_reference")
+        deferred=session.get("deferred",[None]*len(self.EXPERIMENT_LEVELS))
+        recovering=session.get("recovering",False)
+        if ref is not None and not ExperimentGuard.valid_room(ref):
+            raise ValueError("Invalid room reference")
+        if type(recovering) is not bool or not isinstance(deferred,list) or len(deferred)!=len(self.EXPERIMENT_LEVELS):
+            raise ValueError("Invalid guard state")
+        for record in deferred:
+            if record is None:
+                continue
+            if not isinstance(record,dict) or set(record)!={"at","outdoor","room","target","two","reason"} or record["reason"] not in ("room_shortfall","water_shortfall"):
+                raise ValueError("Invalid deferral")
+            for key,lo,hi in (("at",session["since"],time.time()+60),("outdoor",-60,60),("room",5,40),("target",10,65),("two",-10,85)):
+                v=record[key]
+                if v is None and key in ("outdoor","room"):
+                    continue
+                if type(v) not in (int,float) or not math.isfinite(v) or not lo<=v<=hi:
+                    raise ValueError("Invalid deferral value")
+        continuous=session.get("continuous",[None]*len(self.EXPERIMENT_LEVELS))
+        if not isinstance(continuous,list) or len(continuous)!=len(self.EXPERIMENT_LEVELS):
+            raise ValueError("Invalid continuous trials")
+        windows=session.get("windows",[[] for _ in self.EXPERIMENT_LEVELS])
+        if (not isinstance(windows,list) or len(windows)!=len(self.EXPERIMENT_LEVELS)
+                or any(not isinstance(group,list) or len(group)>6 for group in windows)):
+            raise ValueError("Invalid trial windows")
+        records=[(record,False) for record in continuous if record is not None]
+        records.extend((record,True) for group in windows for record in group)
+        for record,partial in records:
+            keys={"start","stop","seconds","outdoor_min","outdoor_max","target_min","target_max","room_min","room_max"}
+            stats={"run_seconds","idle_seconds","defrost_seconds","transition_seconds","starts","short_cycles","defrosts"}
+            if not isinstance(record,dict) or (set(record)-{"capacity","interrupted"}) not in (keys,keys|{"energy"},keys|stats,keys|stats|{"energy"},keys|stats|{"energy","blocks"}) or any(type(record[k]) not in (int,float) or not math.isfinite(record[k]) for k in keys):
+                raise ValueError("Invalid continuous trial")
+            interrupted=record.get("interrupted",False)
+            if type(interrupted) is not bool or interrupted and record.get("energy") is not None:
+                raise ValueError("Invalid interrupted window")
+            blocks=record.get("blocks",1)
+            if type(blocks) is not int or blocks not in (1,6) or partial and blocks!=1:
+                raise ValueError("Invalid trial block count")
+            if partial and not stats<=set(record):
+                raise ValueError("Missing trial statistics")
+            if stats<=set(record):
+                if any(type(record[k]) not in (int,float) or not math.isfinite(record[k]) or not 0<=record[k]<=record["seconds"] for k in stats):
+                    raise ValueError("Invalid trial statistics")
+                if any(type(record[k]) is not int for k in ("starts","short_cycles","defrosts")) or record["short_cycles"]>record["starts"]:
+                    raise ValueError("Invalid trial counts")
+                if abs(sum(record[k] for k in ("run_seconds","idle_seconds","defrost_seconds","transition_seconds"))-record["seconds"])>1:
+                    raise ValueError("Invalid trial phase coverage")
+            capacity=record.get("capacity")
+            if capacity is not None:
+                ckeys={"observed_seconds","limited_seconds","limited_deficit_seconds","deficit_k_seconds","fact_hz_seconds","fset_hz_seconds"}
+                if not stats<=set(record) or not isinstance(capacity,dict) or set(capacity)!=ckeys or any(type(v) not in (int,float) or not math.isfinite(v) or v<0 for v in capacity.values()):
+                    raise ValueError("Invalid capacity statistics")
+                if not capacity["limited_deficit_seconds"]<=capacity["limited_seconds"]<=capacity["observed_seconds"]<=record["run_seconds"]+1:
+                    raise ValueError("Invalid capacity coverage")
+            energy=record.get("energy")
+            if energy is not None:
+                ekeys={"seconds","kwh","paired_seconds","paired_kwh","net_heat_kwh","defrost_kwh","defrost_heat_kwh",
+                       "defrost_seconds","defrost_paired_seconds","paired_fraction","time_fraction","cop_net",
+                       "flow_estimated","electricity_estimated"}
+                if not isinstance(energy,dict) or set(energy)-{"measurement_source"}!=ekeys or any(type(energy[k]) is not bool for k in ("flow_estimated","electricity_estimated")):
+                    raise ValueError("Invalid continuous energy")
+                if "measurement_source" in energy and not EnergyMonitor.valid_measurement_source(energy["measurement_source"]):
+                    raise ValueError("Invalid COP measurement source")
+                for k,v in energy.items():
+                    if k in ("flow_estimated","electricity_estimated","measurement_source") or v is None and k in ("cop_net","time_fraction"):
+                        continue
+                    if type(v) not in (int,float) or not math.isfinite(v):
+                        raise ValueError("Invalid continuous energy value")
+                if not 0<=energy["paired_seconds"]<=energy["seconds"]<=record["seconds"]+20:
+                    raise ValueError("Invalid continuous energy coverage")
+            if not (session["since"]<=record["start"]<record["stop"]<=time.time()+60 and
+                    (1800<=record["seconds"]<=1865 if partial else 10800<=record["seconds"]<=10800+65*blocks) and
+                    (record["seconds"]-20<=record["stop"]-record["start"]<=ContinuousTrial.MAX_WALL_SPAN if interrupted else
+                     abs(record["stop"]-record["start"]-record["seconds"])<=20 if blocks==1 else
+                     record["stop"]-record["start"]>=record["seconds"]-120) and
+                    -60<=record["outdoor_min"]<=record["outdoor_max"]<=60 and
+                    (blocks==6 or record["outdoor_max"]-record["outdoor_min"]<=2+1e-6) and
+                    10<=record["target_min"]<=record["target_max"]<=65 and
+                    (blocks==6 or record["target_max"]-record["target_min"]<=1.0+1e-6) and
+                    5<=record["room_min"]<=record["room_max"]<=40 and
+                    (blocks==6 or record["room_max"]-record["room_min"]<=.5+1e-6)):
+                raise ValueError("Invalid continuous trial range")
+        for group in windows:
+            if any(a["stop"]>b["start"] for a,b in zip(group,group[1:])):
+                raise ValueError("Overlapping trial windows")
+        self.experiment_windows=windows
+        self.experiment_continuous=continuous
+        if not hasattr(self,"continuous_trial"):
+            self.continuous_trial=ContinuousTrial(duration=1800)
+        self.experiment_deferred=deferred
+        self.experiment_recovering=recovering
+        if not hasattr(self,"experiment_guard"):
+            self.experiment_guard=ExperimentGuard()
+        self.experiment_guard.reference=ref
+
+    def save_guard_checkpoint(self):
+        counts,watermark=self.experiment_progress()
+        metrics=self.experiment_samples()
+        self.persist_experiment({"since":self.experiment_since,"initial":list(self.experiment_initial),
+                                 "counts":counts,"watermark":watermark,"metrics":metrics})
+        self.experiment_counts_saved=counts
+        self.experiment_watermark=watermark
+        self.experiment_metrics=metrics
+
+    def guard_view(self):
+        guard=getattr(self,"experiment_guard",None)
+        if guard is None:
+            guard=ExperimentGuard()
+        return dict(guard.view(),deferred=getattr(self,"experiment_deferred",[None]*len(self.EXPERIMENT_LEVELS)),
+                    recovering=getattr(self,"experiment_recovering",False),settings_error=getattr(self,"experiment_guard_error",None))
+
+    def guard_recover(self,s,zone,curve):
+        # Safety recovery is a capacity increase only: release FLimit first,
+        # then select the native Turbo preset. No demand/target/START/STOP writes.
+        if (s.mode,s.relay)==("turbo",False):
+            return
+        with self.serial_lock:
+            current,z,target,_=self.snapshot()
+            if (self.activation_reason(current,z,target) is not None or not self.gpio("heatdemandpin")
+                    or not self.flag(self.raw("pch")) or (current.mode,current.relay)!=(s.mode,s.relay)
+                    or abs(current.target-s.target)>.25 or self.g.get("newframe")):
+                return
+            running=current.heating and current.hz>0 and current.requested_hz>0
+            if not running and not self.idle_snapshot_valid(current,z,target):
+                return
+            if running and current.supply_temp>=current.target+self.thresholds.model(current)["stop"]["offset"]-self.reg.cfg.stop_margin:
+                return
+            mode,relay=(current.mode,False) if current.relay else ("turbo",False)
+            issued=time.monotonic()
+            self.pending=(mode,relay,issued+90,issued)
+            self.observer.interrupt("context_changed",time.time())
+            self.experiment_idle=None
+            self.report_event("issued","Ochrona komfortu: "+mode+" / FLimit OFF")
+            if current.relay:
+                _,ok=self.g["flimitchange"]("0")
+                if ok!="success" or self.gpio("freqlimitpin"):
+                    self.fail("experiment recovery FLimit readback mismatch")
+            else:
+                _,ok=self.g["new_presetchange"](mode)
+                if ok is not True:
+                    self.fail("experiment recovery preset write not acknowledged")
+
+    def load_owner(self):
+        if self.resume_path is None:
+            return
+        try:
+            if self.resume_path.is_symlink() or self.resume_path.stat().st_size>16:
+                raise ValueError("invalid owner file")
+            saved=self.resume_path.read_text(encoding="ascii").strip()
+            if saved not in ("auto","experiment","manual","legacy"):
+                raise ValueError("invalid owner")
+            self.resume_requested=saved in ("auto","experiment")
+            self.resume_mode=saved if self.resume_requested else None
+            self.control="manual" if saved in ("auto","experiment","manual") else "legacy"
+        except FileNotFoundError:
+            pass
+        except (OSError,ValueError):
+            self.control="manual"
+            self.resume_error="Nie można odczytać zapamiętanego trybu; sterowanie ręczne"
+
+    def persist_owner(self,mode):
+        if self.resume_path is None:
+            self.resume_requested=False
+            return
+        value=mode if mode in ("auto","experiment","manual") else "legacy"
+        temp=None
+        try:
+            if self.resume_path.is_symlink():
+                raise ValueError("invalid owner path")
+            fd,temp=tempfile.mkstemp(prefix=".adaptive-owner-",dir=self.resume_path.parent)
+            with os.fdopen(fd,"w",encoding="ascii") as stream:
+                stream.write(value+"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp,self.resume_path)
+            temp=None
+            fd=os.open(str(self.resume_path.parent),os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self.resume_requested=False
+            self.resume_error=None
+        except (OSError,ValueError) as e:
+            self.resume_requested=False
+            self.resume_error="Nie można zapisać trybu na dysku; sprawdź pamięć przed restartem"
+            self.g["logging"].error("Adaptive owner persistence failed: %s",type(e).__name__)
+            raise SelectionBlocked(self.resume_error) from None
+        finally:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    def resume_auto(self):
+        if not self.resume_requested:
+            return
+        mode=getattr(self,"resume_mode",None) or "auto"
+        self.status={"reason":mode+" resume pending","reason_pl":("Eksperyment" if mode=="experiment" else "Auto")+" po restarcie – oczekiwanie na świeże pomiary i normalne CO","risk":"paused"}
+        if self.ready_log_count<2:
+            return
+        try:
+            s,zone,curve,_=self.snapshot()
+            if self.activation_reason(s,zone,curve) or not self.flag(self.raw("pch")) or not self.gpio("heatdemandpin"):
+                return
+            with self.frames_lock:
+                power=int(self.frames["R101"][1][0])&255
+            if not (power&1 and power&4 and not power&2):
+                return
+        except Exception:
+            return
+        if mode=="experiment":
+            if not self.experiment_saved or self.experiment_error:
+                self.persist_owner("manual")
+                return
+            wall=time.time()
+            room=self.fresh_room_sensor("intemp",wall)
+            outdoor=self.fresh_room_sensor("outtemp",wall)
+            if not ExperimentGuard.valid_room(room) or outdoor is None or not -60<=outdoor<=60:
+                return
+            # Existing comfort recovery remains in charge if reference is breached.
+            saved=self.continuous_trial.checkpoint()
+            self.choose("experiment","manual",resume_record=saved)
+        else:
+            try:
+                self.choose("auto","manual")
+            except InactiveCircuit:
+                # CO can switch off between the boot check and choose's fresh read.
+                return
+        self.g["logging"].info("Adaptive %s restored after restart; fresh telemetry verified",mode)
+
+    def note(self,key,regs):
+        # Separate lock: never hold controller lock in the serial reader.
+        with self.frames_lock:
+            if len(regs)==self.SIZES[key]:
+                now=time.monotonic()
+                self.frames[key]=(now,tuple(regs))
+                if key in DefrostTrace.BANKS:
+                    try:
+                        self.defrost_trace.observe(self.frames,now,time.time())
+                    except Exception:
+                        # Diagnostics must not disrupt ingestion or control.
+                        pass
+            else:
+                self.frames.pop(key,None)
+
+    def raw(self,key):
+        return self.g.get("statusdict",{}).get(key,{}).get("value")
+
+    @staticmethod
+    def flag(v):
+        if v in (True,1,"1","on","ON"):
+            return True
+        if v in (False,0,"0","off","OFF"):
+            return False
+        raise ValueError("unknown boolean state")
+
+    @staticmethod
+    def number(v):
+        if isinstance(v,bool):
+            raise ValueError("invalid numeric data")
+        n=float(v)
+        if not math.isfinite(n):
+            raise ValueError("nonfinite data")
+        return n
+
+    def gpio(self,pin):
+        value=self.g["GPIO"].input(self.g[pin])
+        if type(value) is not str or value not in ("0","1"):
+            raise ValueError("GPIO readback unavailable: "+pin)
+        return value=="1"
+
+    def snapshot(self,frames=None):
+        if frames is None:
+            with self.frames_lock:
+                f=dict(self.frames)
+        else:
+            f=frames
+        now=time.monotonic()
+        if set(f)!=set(self.SIZES) or any(not 0<=now-t<=self.MAX_AGE for t,_ in f.values()):
+            raise ValueError("waiting for four recent complete frames")
+        a,b,c,d=(list(f[k][1]) for k in ("R101","R141","R201","R241"))
+        p=self.g["PyHaier"]
+        target=self.number(p.GetCHTemp(a))
+        water=p.GetTwiTwo(b)
+        ci=p.GetCompInfo(d)
+        mode=str(p.GetMode(c)).lower()
+        if mode not in ("quiet","eco","turbo"):
+            raise ValueError("unknown preset readback")
+        relay=self.gpio("freqlimitpin")
+        power=int(a[0])&255
+        heating=bool(power&1 and power&4 and not power&2) and self.gpio("heatdemandpin")
+        valve=str(p.Get3way(b)).upper()
+        defrost=str(p.GetDefrost(b)).upper()
+        frost=str(p.GetAntifreeze(b)).upper()
+        # Existing decoders return textual flags; unknown values fail closed.
+        if defrost not in ("DEFROST","NORMAL","OFF","ON","0","1","NO DEFROST","NODEFROST","NOT DEFROST"):
+            # Cross-check decoded status rather than accepting an unknown token.
+            defrost_on=self.flag(self.raw("defrost"))
+            if defrost_on!=(defrost=="DEFROST"):
+                raise ValueError("defrost disagreement")
+        else:
+            defrost_on=defrost in ("DEFROST","ON","1")
+        frost_on=frost=="ANTIFREEZE" or self.flag(self.raw("antifreeze"))
+        override=any(self.flag(self.raw(k)) for k in
+                     ("service_set_pump","service_set_heater","antifreeze_custom",
+                      "anti_legionella_active","ch_cooling"))
+        override=override or frost_on or bool(self.g.get("_dhwwl_active")) or bool(self.g.get("_tz_forcing_flimit"))
+        # Guard native CH enable and operating state independently.
+        heating=heating and self.flag(self.raw("ch_heating"))
+        error=self.number(p.GetError(b))
+        if error!=int(error):
+            raise ValueError("invalid error")
+        s=Sample(now,target,self.number(water[0]),self.number(water[1]),
+                 self.number(ci[1]),self.number(ci[0]),mode,relay,heating,
+                 defrost_on,True,int(error),valve=="DHW",override)
+        zone=self.g["get_temp_zone"](self.number(self.raw("outtemp")))
+        if zone not in ("normal","frost","warm"):
+            raise ValueError("invalid zone")
+        curve=self.number(self.raw("hcurve"))
+        if valve not in ("CH","DHW"):
+            # Get3way returns '' when both R141 circuit bits are clear.
+            # Require independent OFF readbacks before treating that as a normal stop.
+            if (valve=="" and not (b[0]&0x0600) and not (power&1)
+                    and not self.flag(self.raw("pch")) and not self.flag(self.raw("ch_heating"))
+                    and s.hz==s.requested_hz==0 and self.activation_reason(s,zone,curve) is None):
+                raise InactiveCircuit("CO wyłączone. Adaptive czeka na ponowne włączenie ogrzewania")
+            raise ValueError("unknown valve")
+        return s,zone,curve,f["R201"][0]
+
+    def priority(self):
+        try:
+            s,zone,_,_=self.snapshot()
+            return s.dhw or s.defrost or s.override or s.error!=0 or zone!="normal"
+        except Exception:
+            return True
+
+    def legacy(self,kind,value,zone=None):
+        with self.lock:
+            # Explicit outdoor-zone presets remain authoritative.
+            if self.control in ("legacy","shadow") or zone in ("frost","warm"):
+                if zone in ("frost","warm") and self.control=="experiment":
+                    self.fail("experiment interrupted by priority zone")
+                if zone in ("frost","warm") and self.control=="auto":
+                    self.idle_frame=None
+                    self.pending=None
+                    self.learning.cancel()
+                    self.learning_before=None
+                    self.reg.reset()
+                return self.g["new_presetchange" if kind=="preset" else "flimitchange"](value)
+            return ("Adaptive owns output",False if kind=="preset" else "error")
+
+    def priority_write(self,kind,value):
+        with self.lock:
+            if self.control=="experiment":
+                self.fail("experiment interrupted by priority write")
+            if self.control=="auto":
+                self.idle_frame=None
+                self.pending=None
+                self.learning.cancel()
+                self.learning_before=None
+                self.reg.reset()
+            return self.g["new_presetchange" if kind=="preset" else "flimitchange"](value)
+
+    def legacy_tick(self,name,*args):
+        with self.lock:
+            if self.control in ("legacy","shadow"):
+                return self.g[name](*args)
+
+    def manual(self,kind,value):
+        with self.lock:
+            if self.control in ("manual","auto","experiment"):
+                if self.priority() or self.pending is not None:
+                    return ("Priority operation or pending readback",False if kind=="preset" else "error")
+                try:
+                    self.persist_owner("manual")
+                except SelectionBlocked:
+                    self.control="manual"
+                    return ("Cannot persist Manual hold",False if kind=="preset" else "error")
+                self.control="manual"
+                self.idle_frame=None
+                self.learning.cancel()
+                self.learning_before=None
+                self.reg=Regulator()
+            return self.g["new_presetchange" if kind=="preset" else "flimitchange"](value)
+
+    @staticmethod
+    def activation_reason(s,zone,curve):
+        if s.error:
+            return "Aktywny błąd pompy"
+        if s.dhw:
+            return "Trwa grzanie CWU"
+        if s.defrost:
+            return "Trwa odszranianie"
+        if s.override:
+            return "Aktywna funkcja ochronna lub serwisowa"
+        if zone!="normal":
+            return "Wymuszona strefa temperatury zewnętrznej"
+        if abs(curve-s.target)>1:
+            return "Nastawa pompy różni się od krzywej o ponad 1 K"
+        if not (10<=s.target<=65 and -10<=s.supply_temp<=85 and -10<=s.return_temp<=85):
+            return "Temperatury poza zakresem regulatora"
+        return None
+
+    def choose(self,mode,expected,resume_record=None):
+        with self.lock:
+            restart_experiment=mode=="experiment_new"
+            if restart_experiment:
+                mode="experiment"
+            if mode not in ("legacy","manual","shadow","auto","experiment") or expected!=self.control:
+                raise SelectionBlocked("Stan sterowania zmienił się; odśwież panel")
+            if self.pending is not None:
+                # Disarm immediately, but do not send competing commands.
+                if mode in ("manual","shadow"):
+                    self.control="manual"
+                    self.heater_reductions.reset()
+                    self.resume_requested=False
+                    self.persist_owner("manual")
+                    return
+                raise SelectionBlocked("Oczekiwanie na potwierdzenie poprzedniego polecenia")
+            if mode in ("auto","experiment"):
+                try:
+                    s,zone,curve,_=self.snapshot()
+                except InactiveCircuit:
+                    raise
+                except Exception:
+                    raise SelectionBlocked("Brak pełnego, świeżego odczytu pompy lub GPIO") from None
+                reason=self.activation_reason(s,zone,curve)
+                if reason:
+                    raise SelectionBlocked(reason)
+                # The Adaptive owner gates legacy CO writers. Stored legacy
+                # preset/FLimit policies remain untouched for a return to Legacy.
+            # Manual hold must take effect in RAM even if disk is read-only.
+            # Do not keep actuating just because the user cannot persist a stop.
+            if mode!="auto":
+                self.control="manual"
+                self.resume_requested=False
+                self.learning.cancel()
+                self.learning_before=None
+                self.reg.reset()
+            self.persist_owner("manual" if mode=="experiment" else mode)
+            if mode=="experiment" and (restart_experiment or not self.experiment_saved):
+                since=time.time()
+                initial=(s.mode,s.relay)
+                # Persist before allowing any experiment writes.
+                self.persist_experiment({"since":since,"initial":list(initial)})
+                self.experiment_counts_saved=[0]*len(self.EXPERIMENT_LEVELS)
+                self.experiment_metrics=[[] for _ in self.EXPERIMENT_LEVELS]
+                self.experiment_watermark=0
+                self.experiment_since=since
+                self.experiment_initial=initial
+                self.experiment_deferred=[None]*len(self.EXPERIMENT_LEVELS)
+                self.experiment_recovering=False
+                self.experiment_continuous=[None]*len(self.EXPERIMENT_LEVELS)
+                self.experiment_windows=[[] for _ in self.EXPERIMENT_LEVELS]
+                self.experiment_guard.reference=self.fresh_room_sensor('intemp',time.time())
+                self.save_guard_checkpoint()
+            self.experiment_guard.reset()
+            self.continuous_trial.reset()
+            self.control=mode
+            if mode=="experiment":
+                try:
+                    if resume_record is not None and not restart_experiment:
+                        self.continuous_trial.restore(resume_record)
+                    self.save_guard_checkpoint()
+                    self.persist_owner("experiment")
+                except SelectionBlocked:
+                    self.control="manual"
+                    self.continuous_trial.reset()
+                    raise
+            self.report_event("owner","selected "+mode)
+            self.report.interrupt()
+            self.capacity_learning.interrupt()
+            self.thresholds.interrupt()
+            self.observer.interrupt("context_changed",time.time())
+            self.experiment_idle=None
+            self.learning.cancel()
+            self.learning_before=None
+            self.fault=None
+            self.invalid_since=None
+            self.reg=Regulator()
+            self.heater_reductions.reset()
+            self.idle_frame=None
+            self.status={"reason":"control selected: "+mode,"reason_pl":"Wybrany sposób sterowania: "+self.OWNER_NAMES[mode],"risk":"paused"}
+
+    def fail(self,reason):
+        self.report_event("fault",reason)
+        self.report.interrupt()
+        self.thresholds.interrupt()
+        self.learning.cancel()
+        self.learning_before=None
+        self.control="manual"
+        try:
+            self.persist_owner("manual")
+        except SelectionBlocked:
+            reason+="; "+str(self.resume_error)
+        self.reg=Regulator()
+        self.fault=reason
+        self.status={"reason":reason,"reason_pl":self.display_reason(None,reason),"risk":"paused"}
+        self.g["logging"].warning("Adaptive modulation disarmed: %s",reason)
+
+    @staticmethod
+    def display_reason(s,reason):
+        # Presentation only: never change the decision, thresholds or timing.
+        labels={
+            "hold: settling, balanced or recovering":"Adaptive utrzymuje poziom mocy i obserwuje temperatury",
+            "external control owns outputs":"Ustawieniami pompy steruje inny tryb",
+            "unknown preset or relay":"Nie udało się odczytać trybu pompy lub stanu ogranicznika",
+            "experiment interrupted by priority zone":"Test przerwany przez priorytetową strefę temperatury zewnętrznej",
+            "experiment interrupted by priority write":"Test przerwany przez polecenie o wyższym priorytecie",
+            "command readback unavailable":"Brak odczytu potwierdzającego polecenie",
+            "command readback did not match":"Pompa odczytała inne ustawienie niż wysłane",
+            "telemetry lost; manual hold":"Brak aktualnych pomiarów. Adaptive przeszedł na sterowanie ręczne",
+            "controller exception":"Błąd regulatora. Adaptive przeszedł na sterowanie ręczne",
+            "waiting for four recent complete frames":"Oczekiwanie na komplet świeżych danych z pompy",
+            "unknown boolean state":"Nieznany stan sygnału pompy",
+            "unknown valve":"Nie udało się ustalić położenia zaworu CO/CWU",
+            "defrost disagreement":"Odczyty stanu odszraniania są niespójne",
+            "unknown preset readback":"Nie udało się odczytać trybu pompy",
+            "invalid numeric data":"Nieprawidłowa wartość w pomiarach pompy",
+            "nonfinite data":"Brak poprawnej wartości liczbowej w pomiarach pompy",
+            "invalid error":"Nie udało się odczytać kodu błędu pompy",
+            "hold: inverter ramping down":"Falownik już obniża częstotliwość zadaną i rzeczywistą",
+            "hold: stabilizing after start or change":"Trwa stabilizacja po starcie lub zmianie poziomu",
+            "hold: learned lower capacity shortfall":"Pominięto próbę redukcji – niższy poziom wcześniej nie pokrywał zapotrzebowania",
+            "hold: supply recovering":"Temperatura zasilania zbliża się do nastawy",
+            "hold: supply sufficient":"Temperatura zasilania wystarcza przy tej nastawie",
+            "hold: shortfall criteria not met":"Zasilanie poniżej nastawy – kryteria zwiększenia mocy jeszcze niespełnione",
+            "hold: previous reduction failed":"Trwa blokada ponownej redukcji po nieudanej próbie",
+            "confirming shortfall":"Potwierdzanie utrzymującego się niedoboru",
+            "confirming cycling_risk":"Potwierdzanie ryzyka zatrzymania sprężarki",
+            "confirming surplus":"Potwierdzanie nadwyżki ciepła",
+            "confirming efficiency_probe":"Potwierdzanie warunków do próby niższego poziomu",
+            "reduce before overshoot":"Zmniejszenie dostępnej mocy przed przekroczeniem progu",
+            "probe lower capacity":"Próba niższego poziomu mocy",
+            "capacity boundary or restriction":"Osiągnięto granicę dostępnych poziomów mocy",
+            "minimum available envelope; native modulation or stop":"Najniższy poziom – dalszą modulacją steruje pompa",
+            "increase available capacity":"Potwierdzony niedobór – zwiększenie dostępnej mocy",
+            "restore previous capacity; reduction failed":"Powrót do poprzedniej mocy po nieskutecznej redukcji",
+        }
+        message, separator, extra=reason.partition("; ")
+        if reason in labels or message in labels:
+            return labels.get(reason) or labels[message]+separator+extra
+        if "FLimit" in message and "readback mismatch" in message:
+            return "Odczyt ogranicznika częstotliwości (FLimit) różni się od wysłanego ustawienia"+separator+extra
+        if "preset write not acknowledged" in message:
+            return "Pompa nie potwierdziła zmiany trybu pracy"+(separator+extra if extra and extra!="waiting for readback" else "")
+        if reason=="collecting samples":
+            return "Zbieranie pomiarów – oczekiwanie na stabilny odczyt"
+        if reason!="paused: operating state or data invalid":
+            return reason
+        if s is None:
+            return "Regulacja wstrzymana. Warunki pracy lub pomiary nie pozwalają na decyzję"
+        values=(s.now,s.target,s.return_temp,s.supply_temp,s.hz,s.requested_hz)
+        if not s.fresh or not all(type(v) in (int,float) and math.isfinite(v) for v in values):
+            return "Brak aktualnych lub poprawnych pomiarów"
+        if not (10<=s.target<=65 and -10<=s.return_temp<=85 and -10<=s.supply_temp<=85) or min(s.hz,s.requested_hz)<0:
+            return "Pomiary poza zakresem regulatora"
+        if s.error:
+            return "Aktywny błąd pompy"
+        if s.defrost:
+            return "Odszranianie – regulacja wstrzymana"
+        if s.dhw:
+            return "Grzanie CWU – regulacja CO wstrzymana"
+        if s.override:
+            return "Aktywna funkcja ochronna lub serwisowa"
+        if s.hz==0:
+            return "Postój sprężarki – oczekiwanie na wznowienie ogrzewania"
+        if s.requested_hz==0:
+            return "Pompa kończy pracę – oczekiwanie na wznowienie ogrzewania"
+        if not s.heating:
+            return "Brak aktywnego ogrzewania CO"
+        return "Oczekiwanie na poprawny stan pracy pompy"
+
+    def idle_snapshot_valid(self,s,zone,curve):
+        # A stopped compressor is not necessarily a stopped heating system.
+        # Require CH enabled (R101 + pch), not ch_heating (active operation)
+        # or heat demand GPIO. Real idle telemetry reports ch_heating=off.
+        # Never change mode in cooling, off, DHW, protection or priority zones.
+        with self.frames_lock:
+            stamp,frame=self.frames["R101"]
+            idle_stamp=self.frames["R241"][0]
+        power=int(frame[0])&255
+        return (self.activation_reason(s,zone,curve) is None and s.fresh
+                and s.hz==0 and s.requested_hz==0
+                and bool(power&1 and power&4 and not power&2)
+                and self.flag(self.raw("pch"))
+                and 0<=time.monotonic()-stamp<=self.MAX_AGE
+                and 0<=time.monotonic()-idle_stamp<=self.MAX_AGE)
+
+    def prepare_idle(self,s,zone,curve):
+        # Only called in Auto/Shadow, before the normal running policy.
+        # Two distinct consecutive stopped samples; one output per command.
+        # Native compressor start/stop, setpoint and demand remain untouched.
+        if not self.idle_snapshot_valid(s,zone,curve):
+            self.idle_frame=None
+            return False
+        with self.frames_lock:
+            frame=self.frames["R241"][0]
+        previous=self.idle_frame
+        self.idle_frame=frame
+        self.learning.cancel()
+        self.learning_before=None
+        self.reg.reset()
+        (mode,relay),basis=self.capacity_learning.startup_choice(s,self.fresh_room_sensor("outtemp",time.time()))
+        goal=(mode,relay)
+        actual=s.mode+("+FLimit" if s.relay else "")
+        proposed=mode+("+FLimit" if relay else " / OFF")
+        label=mode.capitalize()+(" + FLimit" if relay else " / FLimit OFF")
+        reason="Postój sprężarki – przygotowanie "+label
+        if (s.mode,s.relay)==goal:
+            reason="Postój sprężarki – "+label+" gotowe do startu"
+        elif previous is None or not 0<frame-previous<=self.MAX_AGE:
+            reason="Postój sprężarki – potwierdzanie postoju przed przygotowaniem"
+        reason+=" · "+{"default":"ustawienie domyślne","no_valid_alternative":"brak potwierdzonej alternatywy","learned":"dobór z historii"}[basis]
+        model=self.thresholds.model(s)
+        if model["start_margin"] is not None and (model["start_margin"]<=0.5 or model["start_eta_min"] is not None and model["start_eta_min"]<=5):
+            reason+=" · zbliża się prognozowany START"
+        self.status={"reason":"idle startup preparation","reason_pl":reason,
+                     "risk":"paused","actual":actual,"proposed":proposed,"startup_basis":basis,
+                     "target":s.target,"return_temp":s.return_temp,"stop_target":model["stop_target"],
+                     "supply_temp":s.supply_temp,"stop_sensor":"two","stop_margin":model["stop_target"]-s.supply_temp,"down_confirm":self.reg.cfg.down_confirm,
+                     "surplus_band":self.reg.cfg.surplus_band}
+        if self.control!="auto" or (s.mode,s.relay)==(mode,relay) or previous is None or not 0<frame-previous<=self.MAX_AGE:
+            return True
+        # Preserve a near-complete STOP observation for at most one tick
+        # if both water sensors are still well above the predicted START.
+        # Native restart remains independent; skip this hold near START.
+        edge=self.thresholds.pending
+        if edge is not None and not edge[5] and edge[6] and 30<=s.now-edge[1]<60 and min(s.return_temp,s.supply_temp)>=model["start_target"]+2 and (model["start_eta_min"] is None or model["start_eta_min"]>5):
+            self.status["reason_pl"]="Postój – potwierdzanie progu STOP przed przygotowaniem"
+            return True
+        with self.serial_lock:
+            try:
+                current,z,actual_target,_=self.snapshot()
+            except InactiveCircuit:
+                return True
+            if (not self.idle_snapshot_valid(current,z,actual_target)
+                    or (current.mode,current.relay)!=(s.mode,s.relay)
+                    or abs(current.target-s.target)>0.25 or self.g.get("newframe")):
+                return True
+            # Recheck the learned goal with fresh telemetry before any write.
+            fresh_goal,_=self.capacity_learning.startup_choice(current,self.fresh_room_sensor("outtemp",time.time()))
+            if fresh_goal!=goal:
+                return True
+            # One output at a time: enable limit before changing preset,
+            # disable it only after the requested preset is confirmed.
+            # Do not train the running policy on changes made at zero Hz.
+            if goal[1] and not current.relay:
+                mode,relay=current.mode,True
+            elif current.mode!=goal[0]:
+                mode,relay=goal[0],current.relay
+            else:
+                mode,relay=current.mode,goal[1]
+            issued=time.monotonic()
+            self.pending=(mode,relay,issued+90,issued)
+            self.report_event("issued","idle: "+mode+" / FLimit "+str(relay))
+            if relay!=current.relay:
+                _,ok=self.g["flimitchange"](str(int(relay)))
+                if ok!="success" or self.gpio("freqlimitpin")!=relay:
+                    self.fail("idle FLimit GPIO readback mismatch")
+            else:
+                _,ok=self.g["new_presetchange"](mode)
+                if ok is not True:
+                    self.fail("idle preset write not acknowledged")
+            self.g["logging"].info("Adaptive idle preparation issued: %s / FLimit %s",mode,relay)
+        return True
+
+    def report_event(self,kind,detail):
+        try:
+            self.report.event(kind,self.control,detail)
+        except Exception:
+            pass
+
+    def report_view(self):
+        with self.lock:
+            data=self.report.snapshot()
+            data["capacity_learning"]=self.capacity_learning.summary()
+            # Do not present an old sampled run as a currently running compressor.
+            if self.report.last is None or not 0<=time.monotonic()-self.report.last[0]<=65:
+                data["current_streak"]=None
+            rows=[]
+            for key,value in self.learning.rows.items():
+                a,b,c,d=map(int,key.split(":"))
+                score=value["score"]
+                learned=value["n"]>=3
+                rows.append(dict(value,context=key,outdoor_band=a*5,target_band=b*3,
+                    transition=data["levels"][c]+" → "+data["levels"][d],tuned=learned,
+                    down_confirm=90-30*score if learned else 90,
+                    surplus_band=1.5-.5*score if learned else 1.5,
+                    early_surplus=2.5-.5*score if learned else 2.5,
+                    forecast_min=3+.5*score if learned else 3))
+            data["learning"]={"contexts":len(rows),"capacity":self.learning.MAX_CONTEXTS,
+                "observations":sum(v["n"] for v in rows),"unsaved":self.learning.dirty,
+                "storage_error":self.learning.storage_error,"rows":sorted(rows,key=lambda x:x["last"],reverse=True)}
+            try:
+                data["learning"]["saved_at"]=self.learning.path.stat().st_mtime if self.learning.path and self.learning.path.exists() else None
+            except OSError:
+                data["learning"]["saved_at"]=None
+            data["experiment_comparison"]=self.experiment_comparison()
+            data["diagnostics"]=self.diagnostic_summary()
+            data["energy"]=self.energy.summary()
+            data["curve_advice"]=self.energy.curve_advice(self.curve_settings(), self.control)
+            data["curve_comparison"]=self.energy.curve_comparison()
+            data["curve_shadow_report"]=_ac04_report(self)
+            data["diagnostic_advisors"]=_da_report(self)
+            data["operation_24h"]=self.operation.summary(time.time())
+            data["thresholds"]=self.thresholds.summary()
+            data["register_watch"]=self.register_watch.summary(time.monotonic())
+            data["defrost_trace"]=self.defrost_trace.summary()
+            data["heater_counter"]=self.heater_view()
+            data["capacity_responses"]=[]
+            for event in data["events"]:
+                detail=event["detail"]
+                if event["kind"]=="owner" and detail.startswith("selected "):
+                    event["detail_pl"]="Wybrany sposób sterowania: "+self.OWNER_NAMES.get(detail[9:],detail[9:])
+                elif event["kind"]=="fault":
+                    event["detail_pl"]=self.display_reason(None,detail)
+                elif event["kind"] in ("issued","confirmed"):
+                    fields=detail.split(" | ")
+                    if len(fields)==3 and fields[2].startswith("Two "):
+                        fields[1]=self.display_reason(None,fields[1])
+                        fields[2]=fields[2].replace("Two ","zasilanie ").replace(" / target ","°C, zadana ")+"°C"
+                    event["detail_pl"]=" · ".join(fields).replace("idle: ","Podczas postoju: ").replace("FLimit False","limit wyłączony").replace("FLimit True","limit włączony").replace("actual/requested","częstotliwość rzeczywista/zadana")
+                elif event["kind"]=="learning" and " score=" in detail:
+                    context,score=detail.rsplit(" score=",1)
+                    result={"-1":"po redukcji zabrakło ciepła","0":"bez wyraźnej przewagi","1":"po redukcji pozostała nadwyżka lub ryzyko zatrzymania"}
+                    if score in result:
+                        event["detail_pl"]="Wynik próby: "+result[score]+". Grupa pomiarów: "+context
+                if event["kind"]=="capacity_response":
+                    try:
+                        record=json.loads(event["detail"])
+                        if isinstance(record,dict):
+                            data["capacity_responses"].append(dict(record,at=event["at"]))
+                            stage={"before":"przed zmianą","+5min":"5 min po zmianie","+15min":"15 min po zmianie"}.get(record.get("stage"))
+                            if stage:
+                                event["detail_pl"]="Pomiar "+stage+". Wyniki w tabeli reakcji po zwiększeniu mocy."
+                    except ValueError:
+                        pass
+            data["capacity_effects"]=summarize_capacity_effects(data["capacity_responses"])
+            try:
+                _unified_history = getattr(self, "_diagnostic_advisors", None)
+                _unified_rows = tuple(_unified_history.rows) if _unified_history is not None else ()
+                data["unified_shadow"] = _unified_build(data, _unified_rows, time.monotonic())
+            except Exception:
+                data["unified_shadow"] = {"schema": 1, "diagnostic_only": True,
+                    "write_authorized": False, "power": {"status": "hold", "reason": "projection_unavailable"}}
+            data["unified_shadow_history"] = _uh_report(self, time.monotonic())
+            return data
+
+    def register_view(self):
+        # Independent of the selected regulator mode; only cached Modbus frames.
+        with self.lock:
+            now=time.monotonic()
+            with self.frames_lock:
+                f=dict(self.frames)
+            fresh=set(f)==set(self.SIZES) and all(0<=now-t<=self.MAX_AGE for t,_ in f.values())
+            decoded=RegisterWatch.decode_registers({k:list(v) for k,(_,v) in f.items()}) if fresh else {"rows":[],"signals":[]}
+            data=self.register_watch.summary(now)
+            return dict(decoded, fresh=fresh and bool(decoded["rows"]), events=data["events"],
+                        saved_at=data["saved_at"], unsaved=data["unsaved"], storage_error=data["storage_error"],
+                        limit=data["limit"])
+
+    def heater_view(self):
+        data=self.heater_counter.summary(time.monotonic())
+        # Do not silently write OFF or delete a prior ownership marker.
+        # It is evidence of a possible historical manual request, not proof.
+        connection="unknown"
+        if self.heater_marker is not None:
+            try:
+                path=self.heater_marker.with_name(".adaptive-heater-connection")
+                if path.is_file() and not path.is_symlink() and path.stat().st_size<=32:
+                    value=path.read_text(encoding="ascii").strip()
+                    if value in ("connected","disconnected"):
+                        connection=value
+            except (OSError,ValueError):
+                pass
+        data["connection"]=connection
+        data["power_kw"]=0 if connection=="disconnected" else None
+        data["previous_request_marker"]=bool(self.heater_marker and
+            (self.heater_marker.exists() or self.heater_marker.is_symlink()))
+        return data
+
+    def publish_reason(self,now):
+        base=self.g.get("mqtt_topic")
+        if not base:
+            return
+        reason=self.status.get("reason_pl") or self.status.get("reason")
+        if not reason:
+            return
+        clients=list(self.g.get("services",[]))
+        self.reason_published={c:v for c,v in self.reason_published.items() if c in clients}
+        for client in clients:
+            try:
+                if not client.is_connected():
+                    self.reason_published.pop(client,None)
+                    continue
+                prev=self.reason_published.get(client)
+                if prev and prev[0]==reason and now-prev[1]<60:
+                    continue
+                result=client.publish(base.rstrip("/")+"/diagnostics/adaptive/reason",reason[:255],qos=1,retain=False)
+                if result.rc==0:
+                    self.reason_published[client]=(reason,now)
+            except Exception:
+                pass
+
+    def observe_heater(self,now):
+        # Count only fresh, distinct R141 samples; no additional RS485 traffic.
+        try:
+            with self.frames_lock:
+                stamp,frame=self.frames.get("R141",(None,None))
+            self.heater_counter.observe(frame,stamp,time.monotonic(),time.time())
+            self.heater_counter.save_if_due(now)
+            d=self.heater_counter.summary(time.monotonic())
+            if d["state"] is None or d["storage_error"]:
+                return
+            base=str(self.g.get("mqtt_topic","")).rstrip("/")
+            if not base:
+                return
+            for client in list(self.g.get("services",[])):
+                try:
+                    if client.is_connected():
+                        for key,value in (("starts",d["starts"]),("seconds",d["seconds"])):
+                            client.publish(base+"/diagnostics/heater/"+key,str(value),qos=0,retain=False)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def observe_registers(self,now):
+        # Independent from CO eligibility and owner. No extra bus transactions.
+        try:
+            with self.frames_lock:
+                f=dict(self.frames)
+            if set(f)!=set(self.SIZES):
+                self.register_watch.interrupt()
+                return
+            stamps=tuple(f[k][0] for k in self.SIZES)
+            frames={k:f[k][1] for k in self.SIZES}
+            context={k:self.raw(k) for k in RegisterWatch.CONTEXT}
+            self.register_watch.observe(frames,stamps,context,time.monotonic(),time.time())
+        except Exception:
+            self.register_watch.interrupt()
+        finally:
+            try:
+                self.register_watch.save_if_due(now)
+            except Exception:
+                pass
+
+    def observe_hysteresis(self):
+        # Separate from regulation; failures must never influence commands.
+        try:
+            with self.frames_lock:
+                frames=dict(self.frames)
+            s,zone,curve,_=self.snapshot(frames)
+            stamps=tuple(frames[k][0] for k in ("R101","R141","R201","R241"))
+            power=int(frames["R101"][1][0])&255
+            if self.observer_frames is not None and not all(a>b for a,b in zip(stamps,self.observer_frames)):
+                if max(stamps)-min(stamps)>self.MAX_AGE:
+                    self.insights.interrupt()
+                    self.operation.interrupt()
+                    self.observer.interrupt("frame_gap",time.time())
+                    self.thresholds.interrupt()
+                    self.report.interrupt()
+                return
+            self.observer_frames=stamps
+            try:
+                self.observe_building(s,time.monotonic())
+            except Exception:
+                self.building_previous=None
+            co_enabled=bool(power&1 and power&4 and not power&2) and self.flag(self.raw("pch"))
+            demand=self.gpio("heatdemandpin")
+            eligible=self.activation_reason(s,zone,curve) is None and co_enabled and demand
+            reason=("fault" if s.error else "dhw" if s.dhw else "defrost" if s.defrost else
+                    "protection" if s.override else "priority_zone" if zone!="normal" else
+                    "target_mismatch" if abs(curve-s.target)>1 else "co_disabled" if not co_enabled else
+                    "no_demand" if not demand else "pending_write" if self.pending is not None else "invalid_sample")
+            try:
+                outdoor=self.number(self.raw("outtemp"))
+            except (TypeError,ValueError):
+                outdoor=None
+            wall=time.time()
+            try:
+                self.capacity_learning.observe(s,self.fresh_room_sensor("outtemp",wall),eligible and self.pending is None,wall)
+            except Exception:
+                self.capacity_learning.interrupt()
+            try:
+                # A4A is an observed controller flag, not a current measurement.
+                hstamp,hframe=frames["R141"]
+                heater=bool(hframe[3]&0x0100) if 0<=time.monotonic()-hstamp<=self.MAX_AGE else None
+                self.insights.observe(s,co_enabled,self.fresh_room_sensor("intemp",wall),self.fresh_room_sensor("outtemp",wall),heater=heater)
+            except Exception:
+                self.insights.interrupt()
+            try:
+                self.operation.observe(s,wall,co_enabled)
+            except Exception:
+                self.operation.interrupt()
+            # Do not discard ordinary Auto modulation or pending writes from
+            # performance cycles. Strict hysteresis keeps its old rules.
+            try:
+                self.report.observe(s,self.control,eligible,wall,outdoor)
+            except Exception:
+                self.report.interrupt()
+            self.observer.observe(s,"manual" if self.control=="experiment" and self.experiment_recovering else self.control,eligible and self.pending is None,wall,outdoor=outdoor,reason=reason)
+            try:
+                self.thresholds.observe(s,eligible and self.pending is None,wall,self.control)
+            except Exception:
+                self.thresholds.interrupt()
+        except Exception:
+            self.building_previous=None
+            self.insights.interrupt()
+            self.operation.interrupt()
+            self.observer.interrupt("telemetry_unavailable",time.time())
+            self.capacity_learning.interrupt()
+            self.report.interrupt()
+            self.thresholds.interrupt()
+        finally:
+            try:
+                self.checkpoint_experiment_progress()
+            except SelectionBlocked:
+                pass
+            self.observer.save_if_due(time.monotonic())
+            try:
+                self.report.save_if_due(time.monotonic())
+                self.thresholds.save_if_due(time.monotonic())
+                self.operation.save_if_due(time.monotonic())
+            except Exception:
+                pass
+
+    def experiment_progress(self):
+        counts=list(self.experiment_counts_saved)
+        watermark=self.experiment_watermark
+        if self.experiment_since is not None:
+            for row in self.observer.rows:
+                c=row["context"]
+                at=row["start"]["at"]
+                if c[0]=="experiment" and at>=self.experiment_since and at>self.experiment_watermark:
+                    pair=tuple(c[1:3])
+                    if pair in self.EXPERIMENT_LEVELS:
+                        i=self.EXPERIMENT_LEVELS.index(pair)
+                        counts[i]=min(self.EXPERIMENT_CYCLES,counts[i]+1)
+                        watermark=max(watermark,at)
+        return counts,watermark
+
+    def experiment_samples(self):
+        samples=[list(group) for group in self.experiment_metrics]
+        for r in self.observer.rows:
+            if self.experiment_since is None or r["context"][0]!="experiment" or r["start"]["at"]<self.experiment_since:
+                continue
+            pair=tuple(r["context"][1:3])
+            if pair not in self.EXPERIMENT_LEVELS:
+                continue
+            group=samples[self.EXPERIMENT_LEVELS.index(pair)]
+            at=r["start"]["at"]
+            existing=next((x for x in group if x[0]==at),None)
+            if existing is not None:
+                outdoor=r.get("stop",{}).get("outdoor")
+                if existing[4] is None and isinstance(outdoor,list) and outdoor and outdoor[0] is not None:
+                    group[group.index(existing)]=existing[:4]+[outdoor[0]]
+                continue
+            if len(group)>=self.EXPERIMENT_CYCLES:
+                continue
+            stop=r.get("stop",{})
+            if "two" not in stop or "twi" not in stop:
+                continue
+            group.append([at,r.get("run_seconds"),stop.get("fact",[None])[0],
+                          stop["two"][0]-stop["twi"][0],stop.get("outdoor",[None])[0] if isinstance(stop.get("outdoor"),list) else stop.get("outdoor")])
+        return samples
+
+    @staticmethod
+    def combine_trial_windows(group):
+        # Sum measured windows, never count gaps as operating time.
+        result={"start":group[0]["start"],"stop":group[-1]["stop"],"blocks":len(group)}
+        for k in ("seconds","run_seconds","idle_seconds","defrost_seconds","transition_seconds","starts","short_cycles","defrosts"):
+            result[k]=sum(w[k] for w in group)
+        for k in ("outdoor","room","target"):
+            result[k+"_min"]=min(w[k+"_min"] for w in group)
+            result[k+"_max"]=max(w[k+"_max"] for w in group)
+        capacity=[w["capacity"] for w in group if w.get("capacity") is not None]
+        if capacity:
+            result["capacity"]={k:sum(c[k] for c in capacity) for k in capacity[0]}
+        energy=[w["energy"] for w in group if w.get("energy") is not None]
+        result["energy"]=None
+        if energy:
+            keys=("seconds","kwh","paired_seconds","paired_kwh","net_heat_kwh","defrost_kwh","defrost_heat_kwh",
+                  "defrost_seconds","defrost_paired_seconds")
+            totals={k:sum(e[k] for e in energy) for k in keys}
+            e=EnergyMonitor.net_result(totals,result["seconds"])
+            e["flow_estimated"]=any(x["flow_estimated"] for x in energy)
+            e["electricity_estimated"]=any(x["electricity_estimated"] for x in energy)
+            # Missing/changed source provenance or mixed weather means descriptive
+            # energy only, not a comparable COP.
+            source=energy[0].get("measurement_source")
+            if source is not None and all(x.get("measurement_source")==source for x in energy):
+                e["measurement_source"]=source
+            if (len(energy)!=len(group) or "measurement_source" not in e
+                    or any(x["cop_net"] is None for x in energy)
+                    or result["outdoor_max"]-result["outdoor_min"]>2
+                    or result["target_max"]-result["target_min"]>1):
+                e["cop_net"]=None
+            result["energy"]=e
+        return result
+
+    def experiment_comparison(self):
+        from statistics import median
+        counts=self.experiment_counts()
+        result=[]
+        for i,(pair,rows) in enumerate(zip(self.EXPERIMENT_LEVELS,self.experiment_samples())):
+            def med(index):
+                values=[r[index] for r in rows if r[index] is not None]
+                return median(values) if values else None
+            result.append({"mode":pair[0],"flimit":pair[1],"completed":counts[i],
+                "retained":len(rows),"run_seconds":med(1),"stop_fact":med(2),
+                "stop_delta":med(3),"outdoor":med(4),
+                "short_cycles":sum(1 for r in rows if r[1] is not None and 0<r[1]<600),
+                "duration_samples":sum(1 for r in rows if r[1] is not None),
+                "deferred":getattr(self,"experiment_deferred",[None]*len(self.EXPERIMENT_LEVELS))[i],
+                "continuous":getattr(self,"experiment_continuous",[None]*len(self.EXPERIMENT_LEVELS))[i],
+                "windows":getattr(self,"experiment_windows",[[] for _ in self.EXPERIMENT_LEVELS])[i],
+                "quality":"complete" if len(rows)>=self.EXPERIMENT_CYCLES else "continuous" if getattr(self,"experiment_continuous",[None]*len(self.EXPERIMENT_LEVELS))[i] is not None else "partial"})
+        groups=self.experiment_samples()
+        outdoor=[sample[4] for rows in groups for sample in rows if sample[4] is not None]
+        spread=max(outdoor)-min(outdoor) if len(outdoor)>=2 else None
+        complete=all(r["quality"]=="complete" and r["completed"]>=self.EXPERIMENT_CYCLES and r["duration_samples"]==self.EXPERIMENT_CYCLES for r in result)
+        comparable=complete and len(outdoor)==len(result)*self.EXPERIMENT_CYCLES and spread is not None and spread<=2
+        observations=[]
+        if comparable:
+            longest=max(r["run_seconds"] for r in result)
+            # Describe a measured property, never infer efficiency or change control.
+            labels=[r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF") for r in result if r["run_seconds"]==longest]
+            observations.append("Najdłuższa mediana cyklu: "+", ".join(labels)+" ("+str(round(longest/60,1))+" min).")
+            observations.append("Nie kontrolowano zysków cieplnych, energii ani nastawy w całej sesji; to nie ranking sprawności.")
+        else:
+            observations.append("Nie wyznaczono zwycięzcy: potrzeba pełnych czasów pracy i pomiarów pogody dla wszystkich cykli.")
+        # A single measured window is not a seasonal winner.
+        measured=[r for r in result if r["continuous"] and
+                  r["continuous"].get("energy") and r["continuous"]["energy"].get("cop_net") is not None
+                  and "run_seconds" in r["continuous"]]
+        for r in measured:
+            c=r["continuous"]; e=c["energy"]
+            label=r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF")
+            observations.append(label+": COP netto próbek "+str(round(e["cop_net"],2))+
+                ", prąd "+str(round(e["kwh"],2))+" kWh, starty zaobserwowane "+str(c["starts"])+
+                ", defrosty "+str(c["defrosts"])+".")
+        if len(measured)>=2:
+            windows=[r["continuous"] for r in measured]
+            if (max(c["outdoor_max"] for c in windows)-min(c["outdoor_min"] for c in windows)<=2
+                    and max(c["target_max"] for c in windows)-min(c["target_min"] for c in windows)<=1
+                    and max(c["room_max"] for c in windows)-min(c["room_min"] for c in windows)<=.5
+                    and windows[0]["energy"].get("measurement_source") is not None
+                    and all(c["energy"].get("measurement_source")==windows[0]["energy"]["measurement_source"] for c in windows)):
+                best=max(c["energy"]["cop_net"] for c in windows)
+                labels=[r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF") for r in measured
+                        if best-r["continuous"]["energy"]["cop_net"]<.05]
+                observations.append("Najwyższy zaobserwowany COP netto w porównywalnych oknach: "+", ".join(labels)+
+                    ". Wynik wstępny, nie wybór automatyczny.")
+            else:
+                observations.append("Brak rankingu COP przy różnicy warunków lub niepotwierdzonej zgodności źródeł pomiaru.")
+        for r in result:
+            records=([r["continuous"]] if r["continuous"] else r["windows"])
+            cap=[w["capacity"] for w in records if w.get("capacity")]
+            if cap:
+                c={k:sum(w[k] for w in cap) for k in cap[0]}
+                t=c["observed_seconds"]
+                if t>0:
+                    label=r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF")
+                    observations.append(label+": pomiar Hz "+str(round(t/60,1))+" min, średnio Fact/Fset "+
+                        str(round(c["fact_hz_seconds"]/t,1))+"/"+str(round(c["fset_hz_seconds"]/t,1))+
+                        " Hz, na limicie "+str(round(100*c["limited_seconds"]/t,1))+
+                        "%, limit z niedoborem Two >= 2 K "+str(round(c["limited_deficit_seconds"]/60,1))+
+                        " min, średni dodatni niedobór "+str(round(c["deficit_k_seconds"]/t,2))+" K (tylko nowe pomiary).")
+            if r["duration_samples"]>=3 and r["short_cycles"]>=2:
+                observations.append(r["mode"]+(" + FLimit" if r["flimit"] else " / FLimit OFF")+": co najmniej 2 z 3 cykli poniżej 10 min; sprawdź taktowanie i zapotrzebowanie.")
+        return {"since":self.experiment_since,"per_level":self.EXPERIMENT_CYCLES,"rows":result,
+                "outdoor_spread":spread,"comparable":comparable,"observations":observations,"guard":self.guard_view(),
+                "assessment":"Porównanie opisowe: podobna pogoda, brak pomiaru energii" if comparable else
+                    "Za mało cykli lub zbyt różne / nieznane warunki pogodowe"}
+
+    def experiment_counts(self):
+        return self.experiment_progress()[0]
+
+    def checkpoint_experiment_progress(self):
+        if not self.experiment_saved or self.experiment_since is None:
+            return
+        counts,watermark=self.experiment_progress()
+        metrics=self.experiment_samples()
+        if watermark==self.experiment_watermark and metrics==self.experiment_metrics:
+            return
+        self.persist_experiment({"since":self.experiment_since,"initial":list(self.experiment_initial),
+                                 "counts":counts,"watermark":watermark,"metrics":metrics})
+        self.experiment_metrics=metrics
+        self.experiment_counts_saved=counts
+        self.experiment_watermark=watermark
+
+    def experiment_tick(self,s,zone,curve,compressor_stamp=None):
+        if compressor_stamp is None:
+            with self.frames_lock:
+                compressor_stamp=self.frames["R241"][0]
+        counts=self.experiment_counts()
+        actual=(s.mode,s.relay)
+        wall=time.time()
+        room=self.fresh_room_sensor("intemp",wall)
+        if not ExperimentGuard.valid_room(room):
+            room=None
+        outdoor=self.fresh_room_sensor("outtemp",wall)
+        if outdoor is not None and not -60<=outdoor<=60:
+            outdoor=None
+        blocker=self.activation_reason(s,zone,curve)
+        eligible=blocker is None and self.gpio("heatdemandpin") and self.flag(self.raw("pch"))
+        before_ref=self.experiment_guard.reference
+        decision=self.experiment_guard.observe(s,room,eligible,self.experiment_recovering,compressor_stamp)
+        heating_state=self.experiment_guard.heating_state
+        self.status={"reason":"experiment observation","reason_pl":"Eksperyment – obserwacja CO",
+                     "risk":"paused","actual":s.mode+(" + FLimit" if s.relay else " / FLimit OFF"),
+                     "target":s.target,"return_temp":s.return_temp,"supply_temp":s.supply_temp,
+                     "hz":s.hz,"requested_hz":s.requested_hz,"heating_state":heating_state}
+        # Defrost is observational only: never issue a command during it.
+        normal_defrost=(s.defrost and s.fresh and not (s.error or s.dhw or s.override)
+                        and zone=="normal" and abs(curve-s.target)<=1
+                        and 10<=s.target<=65 and -10<=s.supply_temp<=85
+                        and -10<=s.return_temp<=85 and self.gpio("heatdemandpin")
+                        and self.flag(self.raw("pch")))
+        if not eligible and not normal_defrost:
+            self.continuous_trial.reset("priority_or_no_demand")
+            self.experiment_idle=None
+            self.status["reason_pl"]="Eksperyment wstrzymany – "+(blocker or "brak zapotrzebowania lub wyłączone CO")
+            return
+        if decision in ("room_shortfall","water_shortfall") and not self.experiment_recovering:
+            i=self.EXPERIMENT_LEVELS.index(actual)
+            self.experiment_deferred[i]={"at":wall,"outdoor":outdoor,"room":room,"target":s.target,
+                                         "two":s.supply_temp,"reason":decision}
+            self.experiment_recovering=True
+            self.experiment_guard.reset()
+            self.observer.interrupt("context_changed",wall)
+            self.experiment_idle=None
+            why={"room_shortfall":"spadek temperatury w domu",
+                 "water_shortfall":"utrzymujący się niedobór temperatury zasilania"}[decision]
+            if heating_state=="capacity_shortfall":
+                why="niedobór mocy przy ustalonej częstotliwości"
+            self.report_event("fault","Odłożona próba "+self.status["actual"]+" – "+why)
+            try:
+                self.save_guard_checkpoint()
+            except SelectionBlocked:
+                # Restore capacity even if disk persistence failed. Never
+                # automatically resume weaker testing until checkpoint succeeds.
+                pass
+        elif before_ref is None and self.experiment_guard.reference is not None:
+            try: self.save_guard_checkpoint()
+            except SelectionBlocked: pass
+        current_index=self.EXPERIMENT_LEVELS.index(actual)
+        can_observe=(not self.experiment_recovering and decision is None and
+                     counts[current_index]<self.EXPERIMENT_CYCLES and
+                     self.experiment_continuous[current_index] is None and
+                     self.experiment_guard.can_retry(self.experiment_deferred[current_index],outdoor))
+        trial=self.continuous_trial.observe(s,room,outdoor,self.experiment_guard.reference,
+                    self.experiment_guard.cfg["minimum_room"],can_observe,wall)
+        if trial is not None:
+            mode=actual[0]+(" + FLimit" if actual[1] else " / FLimit OFF")
+            trial["energy"]=None if trial.get("interrupted") else self.energy.window_summary(trial["start"],trial["stop"],mode,self.experiment_since)
+            group=self.experiment_windows[current_index]
+            old=list(group)
+            if not group or group[-1]["stop"]<=trial["start"]:
+                group.append(trial)
+            if len(group)>=6:
+                self.experiment_continuous[current_index]=self.combine_trial_windows(group)
+            try:
+                self.save_guard_checkpoint()
+                self.report_event("confirmed","Okno eksploatacji 30 min: "+self.status["actual"]+
+                    " ("+str(len(group))+"/6)")
+            except SelectionBlocked:
+                self.experiment_windows[current_index]=old
+                self.experiment_continuous[current_index]=None
+        if normal_defrost:
+            self.experiment_idle=None
+            self.status["reason_pl"]="Odszranianie – wliczane do próby, bez zmian sterowania"
+            return
+        idle=self.idle_snapshot_valid(s,zone,curve)
+        running=self.experiment_guard.running_stable(s)
+        remaining=[i for i,n in enumerate(counts) if n<self.EXPERIMENT_CYCLES and self.experiment_continuous[i] is None]
+        candidates=[i for i in remaining if self.experiment_guard.can_retry(self.experiment_deferred[i],outdoor)]
+        done=not remaining
+        if self.experiment_recovering:
+            why=self.experiment_deferred[current_index]
+            reason="Ochrona komfortu – przywracanie mocy: Turbo / FLimit OFF"
+            if why is not None and why["reason"]=="water_shortfall":
+                reason="Niedobór mocy CO – przywracanie mocy: Turbo / FLimit OFF"
+            self.status.update(reason_pl=reason,
+                               proposed="turbo / FLimit OFF",risk="shortfall")
+            self.experiment_idle=None
+            if actual!=("turbo",False):
+                self.guard_recover(s,zone,curve)
+                return
+            if self.experiment_error:
+                try: self.save_guard_checkpoint()
+                except SelectionBlocked: return
+            if decision!="recovered":
+                self.status["reason_pl"]="Ochrona komfortu – Turbo bez limitu; oczekiwanie na stabilizację"
+                return
+            if not done and not candidates:
+                self.status["reason_pl"]="Komfort odzyskany – oczekiwanie na cieplejsze warunki do pozostałych prób"
+                return
+            if not (idle or running):
+                self.status["reason_pl"]="Komfort odzyskany – oczekiwanie na stabilną pracę lub postój"
+                return
+            self.experiment_recovering=False
+            try:
+                self.save_guard_checkpoint()
+            except SelectionBlocked:
+                self.experiment_recovering=True
+                return
+            self.experiment_guard.reset()
+            self.observer.interrupt("context_changed",wall)
+            return
+        if not done and not candidates:
+            # E.g. after manually resuming a saved session in cold weather.
+            # Do not keep a deferred restricted configuration running.
+            self.experiment_recovering=True
+            self.experiment_guard.reset()
+            try: self.save_guard_checkpoint()
+            except SelectionBlocked: pass
+            self.status["reason_pl"]="Pozostałe próby odłożone – ochrona komfortu"
+            self.guard_recover(s,zone,curve)
+            return
+        goal=self.experiment_initial if done else self.EXPERIMENT_LEVELS[candidates[0]]
+        self.status["proposed"]=goal[0]+(" + FLimit" if goal[1] else " / FLimit OFF")
+        if not idle:
+            self.experiment_idle=None
+        elif actual!=goal:
+            first,previous=self.experiment_idle or (compressor_stamp,compressor_stamp)
+            if compressor_stamp-previous>self.MAX_AGE:
+                first=compressor_stamp
+            fresh_idle=compressor_stamp>previous and compressor_stamp-first>=60
+            self.experiment_idle=(first,compressor_stamp)
+            if not fresh_idle or self.observer.stop is not None:
+                self.status["reason_pl"]="Zmiana konfiguracji – potwierdzanie 60 s naturalnego postoju"
+                return
+        if actual==goal:
+            if done:
+                self.control="manual"
+                try:
+                    self.persist_owner("manual")
+                    self.persist_experiment({"since":self.experiment_since,"initial":list(self.experiment_initial),
+                        "counts":self.experiment_counts(),"watermark":self.experiment_watermark,
+                        "metrics":self.experiment_samples(),"finished":True})
+                    self.experiment_saved=False
+                    self.status["reason_pl"]="Eksperyment zakończony – przywrócono konfigurację początkową"
+                except SelectionBlocked:
+                    self.status["reason_pl"]="Eksperyment zakończony – konfiguracja przywrócona, błąd zapisu stanu"
+                    self.fault=self.experiment_error
+            elif idle:
+                self.status["reason_pl"]="Eksperyment – postój w badanej konfiguracji"
+            elif self.continuous_trial.reason=="settling":
+                # Report only confirmed observation time, never a browser timer.
+                elapsed=min(self.continuous_trial.SETTLE,max(0,int(s.now-self.continuous_trial.since)))
+                required=self.continuous_trial.SETTLE
+                remaining=required-elapsed
+                self.status.update(
+                    reason_pl=f"Eksperyment – stabilizacja {elapsed//60:02d}:{elapsed%60:02d} / {required//60:02d}:{required%60:02d} (pozostało {remaining//60:02d}:{remaining%60:02d})",
+                    stabilization_elapsed_seconds=elapsed,
+                    stabilization_remaining_seconds=remaining,
+                    stabilization_required_seconds=required)
+            elif heating_state=="modulating":
+                self.status.update(reason_pl="Eksperyment – stabilna modulacja CO, zasilanie w granicach progu niedoboru",risk="balanced")
+            elif heating_state=="water_below_target":
+                self.status["reason_pl"]="Eksperyment – zasilanie poniżej nastawy, obserwacja trendu i komfortu"
+            return
+        if not idle:
+            if not running:
+                required=self.experiment_guard.SETTLE
+                elapsed=min(required,max(0,int(self.experiment_guard.running_seconds)))
+                remaining=required-elapsed
+                self.status.update(
+                    reason_pl=(f"Zmiana konfiguracji – praca CO {elapsed//60:02d}:{elapsed%60:02d} / {required//60:02d}:{required%60:02d} (pozostało {remaining//60:02d}:{remaining%60:02d})"
+                               if remaining else "Zmiana konfiguracji – 15 min pracy CO osiągnięte; oczekiwanie na stabilne śledzenie żądanych Hz"),
+                    running_stabilization_elapsed_seconds=elapsed,
+                    running_stabilization_remaining_seconds=remaining,
+                    running_stabilization_required_seconds=required)
+                return
+            reason=self.experiment_running_blocker(s,room)
+            if reason is not None:
+                self.status["reason_pl"]=reason
+                return
+        with self.serial_lock:
+            current,z,target,_=self.snapshot()
+            if (self.activation_reason(current,z,target) is not None or not self.gpio("heatdemandpin")
+                    or not self.flag(self.raw("pch"))
+                    or (current.mode,current.relay)!=actual or abs(current.target-s.target)>0.25
+                    or self.g.get("newframe")):
+                return
+            if idle:
+                if not self.idle_snapshot_valid(current,z,target):
+                    return
+            elif self.experiment_running_blocker(current,self.fresh_room_sensor("intemp",time.time())) is not None:
+                return
+            # One output at a time; enable limit first if needed, then preset,
+            # then remove limit if needed. No writes in Shadow.
+            mode,relay=actual
+            if goal[1] and not relay:
+                relay=True
+            elif mode!=goal[0]:
+                mode=goal[0]
+            else:
+                relay=goal[1]
+            issued=time.monotonic()
+            self.pending=(mode,relay,issued+90,issued)
+            self.observer.interrupt("context_changed",wall)
+            self.experiment_idle=None
+            self.continuous_trial.reset("settling")
+            self.experiment_guard.reset()
+            detail=f"{mode} / FLimit {'ON' if relay else 'OFF'}"
+            phase="postój" if idle else f"CO {current.hz:g}/{current.requested_hz:g} Hz (actual/requested)"
+            self.report_event("issued",f"Zmiana eksperymentu – {detail}, {phase}")
+            self.status["reason_pl"]=f"Wysłano zmianę na {detail} – oczekiwanie na odczyt zwrotny"
+            if mode!=actual[0]:
+                _,ok=self.g["new_presetchange"](mode)
+                if ok is not True:
+                    self.fail("experiment preset write not acknowledged")
+            else:
+                _,ok=self.g["flimitchange"]("1" if relay else "0")
+                if ok!="success" or self.gpio("freqlimitpin")!=relay:
+                    self.fail("experiment FLimit readback mismatch")
+            self.g["logging"].info("Adaptive experiment issued: %s, %s",detail,phase)
+
+    def experiment_running_blocker(self,s,room):
+        if not s.heating or min(s.hz,s.requested_hz)<=0 or not self.experiment_guard.running_stable(s):
+            return "Zmiana konfiguracji – sprężarka w rozruchu, zatrzymaniu lub zmianie obrotów"
+        if self.experiment_guard.room_low(room) or s.target-s.supply_temp>=self.experiment_guard.cfg["water_gap"]:
+            return "Zmiana konfiguracji wstrzymana – obserwacja niedoboru temperatury"
+        model=self.thresholds.model(s)
+        if model["stop_margin"]<=self.reg.cfg.stop_margin or (model["stop_eta_min"] is not None and model["stop_eta_min"]<=3):
+            return "Zmiana konfiguracji wstrzymana – zasilanie blisko przewidywanego STOP"
+        return None
+
+    def tick(self):
+        now=time.monotonic()
+        if now-self.last_tick<self.PERIOD:
+            return
+        if not self.lock.acquire(blocking=False):
+            return
+        sample_for_response=None
+        response_frame_at=None
+        decision=None
+        try:
+            self.last_tick=now
+            _ac03_observe(self,now)
+            _ac04_record(self,now)
+            _da_record(self,now)
+            _uh_record(self,now)
+            try:
+                if self.insights.resource_due(now):
+                    self.insights.resource(now,self.storage_diagnostics())
+            except Exception:
+                pass
+            self.learning.save_if_due(now)
+            self.capacity_learning.save_if_due(now)
+            if self.control not in ("auto","shadow"):
+                self.idle_frame=None
+            if self.control!="auto":
+                self.learning.cancel()
+                self.learning_before=None
+            if self.ready_log_count<3:
+                with self.frames_lock:
+                    stamps={k:t for k,(t,_) in self.frames.items()}
+                good=set(stamps)==set(self.SIZES) and all(0<=now-t<=self.MAX_AGE for t in stamps.values())
+                if good and (self.ready_log_frames is None or
+                             all(t>self.ready_log_frames[k] for k,t in stamps.items())):
+                    self.g["logging"].info("Adaptive integration: four complete recent frames")
+                    self.ready_log_frames=stamps
+                    self.ready_log_count+=1
+            self.observe_heater(now)
+            self.observe_registers(now)
+            try:
+                self.defrost_trace.save_if_due(now)
+            except Exception:
+                pass
+            self.observe_hysteresis()
+            state=None
+            daily=None
+            try:
+                if self.energy.settings()["enabled"]:
+                    wall = time.time()
+                    settings = self.curve_settings()
+                    indoor = self.fresh_room_sensor("intemp", wall)
+                    outdoor = self.fresh_room_sensor("outtemp", wall)
+                    def source(name, entity):
+                        kind = str(self.g.get(name, ""))
+                        return kind + (":" + str(self.g.get(entity, "")) if kind.lower() == "ha" else "")
+                    context = [self.control, source("insidetemp", "insidesensor"),
+                               source("outsidetemp", "outsidesensor")]
+                    daily = (settings, context, indoor, outdoor)
+                    with self.frames_lock:
+                        frames=dict(self.frames)
+                    sample,zone,curve,_=self.snapshot(frames)
+                    power=int(frames["R101"][1][0])&255
+                    co=bool(power&1 and power&4 and not power&2) and self.flag(self.raw("pch"))
+                    group=('fault' if sample.error else 'dhw' if sample.dhw else 'protection' if sample.override else 'defrost' if co and sample.defrost else 'co_run' if co and sample.hz>0 and not sample.defrost else 'co_idle' if co and not sample.defrost else 'other')
+                    mode=sample.mode+(' + FLimit' if sample.relay else ' / FLimit OFF')
+                    session=self.experiment_since if self.control=='experiment' and self.experiment_saved and not self.experiment_recovering else None
+                    circulation=str(self.g["PyHaier"].GetPump(list(frames["R141"][1]))).strip().upper()
+                    circulation=True if circulation=="ON" else False if circulation=="OFF" else None
+                    state=(group,mode,sample.supply_temp-sample.return_temp,session,outdoor,sample.target,circulation)
+                    if abs(curve - sample.target) <= .01:
+                        limit_hz = ExperimentGuard.FREQUENCY_LIMITS.get((sample.mode, sample.relay))
+                        advice = self.energy.advisor.context(settings, outdoor, indoor, sample, self.control, limit_hz)
+                        state += (advice,)
+            except Exception:
+                pass
+            try:
+                cycle_rows=[]
+                if self.energy.settings()["enabled"] and self.experiment_since is not None:
+                    for row in self.observer.rows:
+                        context=row["context"]
+                        if context[0]=="experiment" and row["start"]["at"]>=self.experiment_since:
+                            mode=context[1]+(" + FLimit" if context[2] else " / FLimit OFF")
+                            cycle_rows.append((row["start"]["at"],row["stop"]["at"],mode))
+                self.energy.poll(now,state,cycle_rows,self.experiment_since,daily=daily)
+            except Exception:
+                pass
+            if self.resume_requested:
+                self.resume_auto()
+                return
+            if self.control=="legacy" and self.pending is None:
+                return
+            try:
+                with self.frames_lock:
+                    frames=dict(self.frames)
+                s,zone,curve,stamp=self.snapshot(frames)
+                sample_for_response=s
+                response_frame_at=min(frames[k][0] for k in ("R101","R141","R241"))
+            except Exception as e:
+                self.idle_frame=None
+                self.learning.cancel()
+                self.learning_before=None
+                self.reg.reset()
+                self.experiment_idle=None
+                self.experiment_guard.reset()
+                self.continuous_trial.reset("comfort_or_telemetry")
+                if isinstance(e,InactiveCircuit) and self.control=="auto" and self.pending is None:
+                    self.invalid_since=None
+                    self.status={"reason":"CH switched off","reason_pl":str(e),"risk":"paused"}
+                    return
+                if self.invalid_since is None:
+                    self.invalid_since=now
+                if self.pending and now>self.pending[2]:
+                    self.pending=None
+                    self.fail("command readback unavailable")
+                elif self.control in ("auto","experiment") and now-self.invalid_since>=180:
+                    self.fail("telemetry lost; manual hold")
+                else:
+                    detail=self.display_reason(None,str(e))
+                    self.status={"reason":str(e),"reason_pl":detail if detail!=str(e) else "Oczekiwanie na poprawny odczyt pompy","risk":"paused"}
+                return
+            self.invalid_since=None
+            if self.pending:
+                mode,relay,deadline,issued=self.pending
+                experiment=self.control=="experiment"
+                fresh_readback=stamp>issued and (not experiment or frames["R241"][0]>issued)
+                if (s.mode,s.relay)==(mode,relay) and fresh_readback:
+                    self.pending=None
+                    detail=mode+" / FLimit "+str(relay)
+                    if experiment:
+                        detail+=f", actual/requested {s.hz:g}/{s.requested_hz:g} Hz"
+                        self.g["logging"].info("Adaptive experiment confirmed: %s",detail)
+                    self.report_event("confirmed",detail)
+                    if self.control=="auto":
+                        try:
+                            self.capacity_response.confirm(self.report,issued,now,s)
+                        except Exception:
+                            self.g["logging"].exception("Adaptive response confirmation unavailable")
+                    before=self.learning_before
+                    self.learning_before=None
+                    if before is not None and self.control=="auto":
+                        original,outdoor=before
+                        current_outdoor=self.number(self.raw("outtemp"))
+                        if abs(current_outdoor-outdoor)<=1.5:
+                            self.learning.start(original,s,outdoor)
+                elif now>deadline:
+                    self.pending=None
+                    self.fail("command readback did not match")
+                    return
+                else:
+                    self.status={"reason":"waiting for confirmed preset and relay","risk":"paused",
+                                 "reason_pl":f"Oczekiwanie na odczyt zwrotny {mode} / FLimit {'ON' if relay else 'OFF'}"}
+                    return
+            if self.control=="experiment":
+                self.experiment_tick(s,zone,curve,frames["R241"][0])
+                return
+            if self.control=="manual":
+                if self.fault is None:
+                    self.status={"reason":"manual control; no adaptive writes","reason_pl":"Sterowanie ręczne. Adaptive obserwuje pracę pompy","risk":"paused"}
+                return
+            if zone!="normal" or s.dhw or s.defrost or s.override or s.error or abs(curve-s.target)>1:
+                self.idle_frame=None
+                self.learning.cancel()
+                self.learning_before=None
+                self.reg.reset()
+                if s.error or s.dhw or s.override or s.defrost:
+                    detail=self.display_reason(s,"paused: operating state or data invalid")
+                elif zone!="normal":
+                    detail="Sterowanie przejęła strefa temperatury zewnętrznej: "+zone
+                else:
+                    detail="Oczekiwanie na zgodność nastawy pompy z krzywą grzewczą"
+                self.status={"reason":"priority zone, protection, DHW or setpoint mismatch",
+                             "reason_pl":detail,"risk":"paused"}
+                return
+            if self.prepare_idle(s,zone,curve):
+                return
+            model=self.thresholds.model(s)
+            stop_offset=model["stop"]["offset"]
+            if self.control=="auto":
+                outdoor=self.number(self.raw("outtemp"))
+                self.learning.observe(s,outdoor,stop_offset)
+                self.reg.cfg=self.learning.settings(s,outdoor)
+            d=self.reg.step(s,control=self.control,stop_offset=stop_offset,
+                            capacity_model=self.capacity_learning,outdoor=self.fresh_room_sensor("outtemp",time.time()))
+            decision=d
+            label=lambda i: None if i is None else LEVELS[i][0]+("+FLimit" if LEVELS[i][1] else "")
+            self.status={"reason":d.reason,"reason_pl":self.display_reason(s,d.reason),"risk":d.risk,"actual":label(d.current),
+                         "proposed":label(d.proposed),"target":s.target,
+                         "supply_error":d.supply_error,"forecast":d.predicted_surplus,
+                         "return_temp":s.return_temp,"return_trend":None if d.trend is None else -d.trend,
+                         "supply_temp":s.supply_temp,"supply_forecast":d.supply_forecast,
+                         "supply_trend":None if d.supply_trend is None else -d.supply_trend,
+                         "stop_sensor":"two","stop_target":model["stop_target"],"stop_margin":model["stop_target"]-s.supply_temp,
+                         "deficit_integral":d.deficit_integral,
+                         "down_confirm":self.reg.cfg.down_confirm,
+                         "surplus_band":self.reg.cfg.surplus_band}
+            if self.control!="auto" or d.proposed==d.current or d.proposed is None:
+                return
+            # Re-read immediately, and serialize against legacy set_newframe callers.
+            with self.serial_lock:
+                try:
+                    with self.frames_lock:
+                        _uur_frames=dict(self.frames)
+                    current,z,actual_target,_=self.snapshot(_uur_frames)
+                except InactiveCircuit:
+                    return
+                if z!="normal" or current.override or current.defrost or current.dhw or current.error or not current.heating or current.hz<=0 or current.requested_hz<=0 or (current.mode,current.relay)!=(s.mode,s.relay) or abs(current.target-s.target)>0.25 or abs(actual_target-current.target)>1 or self.g.get("newframe"):
+                    return
+                mode,relay=LEVELS[d.proposed]
+                if d.reason in ("increase available capacity","restore previous capacity; reduction failed") and current.supply_temp-current.target>=self.thresholds.model(current)["stop"]["offset"]-self.reg.cfg.stop_margin:
+                    return
+                d=_uur_apply(self,s,d,current,actual_target,_uur_frames)
+                decision=d
+                if d.proposed==d.current:
+                    return
+                issued=time.monotonic()
+                self.learning.cancel()
+                self.learning_before=(s,outdoor)
+                try:
+                    increase=d.reason in ("increase available capacity","restore previous capacity; reduction failed")
+                    self.capacity_response.issue(issued,current,(mode,relay),self.energy.recent_power_kw(issued),increase)
+                except Exception:
+                    self.g["logging"].exception("Adaptive response baseline unavailable")
+                self.pending=(mode,relay,issued+90,issued)
+                self.report_event("issued",str(self.status["actual"])+" → "+str(self.status["proposed"])+" | "+d.reason+" | Two "+str(s.supply_temp)+" / target "+str(s.target))
+                if mode!=s.mode:
+                    _,ok=self.g["new_presetchange"](mode)
+                    if ok is not True:
+                        self.fail("preset write not acknowledged; waiting for readback")
+                elif relay!=s.relay:
+                    _,ok=self.g["flimitchange"]("1" if relay else "0")
+                    if ok!="success" or self.gpio("freqlimitpin")!=relay:
+                        self.fail("FLimit GPIO readback mismatch")
+                else:
+                    self.pending=None
+            self.g["logging"].info("Adaptive proposal issued: %s",self.status)
+        except Exception:
+            self.g["logging"].exception("Adaptive modulation tick failed")
+            self.fail("controller exception")
+        finally:
+            try:
+                self.checkpoint_partial_window(now)
+            except SelectionBlocked:
+                pass
+            finally:
+                try:
+                    self.maintenance_observation()
+                except Exception:
+                    # Missing evidence must block maintenance, never control CO.
+                    pass
+                try:
+                    self.capacity_response.observe(self.report,now,sample_for_response,
+                        self.energy.recent_power_kw(now),self.control,response_frame_at)
+                    self.publish_reason(now)
+                except Exception:
+                    self.g["logging"].exception("Adaptive diagnostic sample unavailable")
+                try:
+                    if (sample_for_response is not None and self.control=="auto"
+                            and self.activation_reason(s,zone,curve) is None and self.flag(self.raw("pch"))
+                            and s.heating and min(s.hz,s.requested_hz)>0 and frames["R141"][1][3]&0x0100):
+                        guard=self.experiment_guard.cfg
+                        self.heater_reductions.observe(self.report,s,frames["R141"][0],decision,
+                            guard["water_gap"],guard["water_minutes"],self.reg.cfg.trend_band)
+                    else:
+                        self.heater_reductions.reset()
+                except Exception:
+                    self.heater_reductions.reset()
+                    self.g["logging"].exception("Adaptive heater observation unavailable")
+                self.lock.release()
+
+    def maintenance_observation(self):
+        """Read-only maintenance evidence from actual fresh RS485 frames."""
+        now=time.monotonic()
+        result={"time":now,"frame":None,"idle":False}
+        try:
+            with self.frames_lock:
+                frames=dict(self.frames)
+            if set(frames)!=set(self.SIZES) or any(not 0<=now-t<=35 for t,_ in frames.values()):
+                raise ValueError("maintenance telemetry stale")
+            s,zone,curve,_=self.snapshot(frames)
+            result.update(frame=frames["R241"][0],fact=s.hz,fset=s.requested_hz,
+                idle=(s.hz==0 and s.requested_hz==0 and not
+                    (s.defrost or s.dhw or s.override or s.error or self.pending or
+                     self.g.get("newframe") or self.resume_requested) and zone=="normal"))
+        except InactiveCircuit:
+            # snapshot() raises this only after four complete recent frames,
+            # independent CO OFF readbacks, zero actual/requested frequency,
+            # clear circuit bits and successful priority/activation checks.
+            # Do not reinterpret any other decoder or telemetry failure.
+            if (self.control in ("auto","legacy","manual","shadow")
+                    and self.fault is None and not self.pending
+                    and not self.g.get("newframe") and not self.resume_requested):
+                result.update(frame=frames["R241"][0],fact=0.0,fset=0.0,
+                              idle=True,co_off=True)
+        except Exception:
+            pass
+        self.g["logging"].info("Adaptive maintenance: %s",json.dumps(result,separators=(",",":")))
+
+    def checkpoint_partial_window(self,now):
+        if not self.experiment_saved or self.experiment_since is None or self.experiment_path is None:
+            return
+        if self.resume_requested and getattr(self,"resume_mode",None)=="experiment":
+            return
+        record=self.continuous_trial.checkpoint() if self.control=="experiment" and self.pending is None else None
+        old=getattr(self,"partial_saved",None)
+        if record==old:
+            return
+        # Clear an invalidated window immediately; otherwise checkpoint every 2 min.
+        last=getattr(self,"partial_saved_at",None)
+        if record is None or old is None or last is None or now-last>=120:
+            self.save_guard_checkpoint()
+
+    @staticmethod
+    def validate_curve(value):
+        if not isinstance(value,dict) or set(value)!={"mode","slope","shift","gain","points"}:
+            raise ValueError("invalid curve fields")
+        if value["mode"] not in ("manual","static","auto","directly"):
+            raise ValueError("invalid curve mode")
+        def number(v,lo,hi):
+            if type(v) not in (int,float) or not math.isfinite(v) or not lo<=v<=hi:
+                raise ValueError("invalid curve number")
+            return float(v)
+        points=value["points"]
+        if not isinstance(points,list) or len(points)!=14:
+            raise ValueError("14 curve points required")
+        return {"mode":value["mode"],"slope":number(value["slope"],0,5),
+                "shift":number(value["shift"],-30,30),"gain":number(value["gain"],0,20),
+                "points":[number(v,0,65) for v in points]}
+
+    def curve_settings(self):
+        try:
+            c=self.g["config"]["SETTINGS"]
+            return self.validate_curve({"mode":c["heatingcurve"].strip().lower(),
+                "slope":float(c["hcslope"]),"shift":float(c["hcpshift"]),"gain":float(c["hcamp"]),
+                "points":[float(v) for v in c["hcman"].split(",")]})
+        except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+            return None
+
+    def save_curve(self,value,expected,path="/opt/config.ini"):
+        # Same config keys and reload path as Stable. Atomic replacement, not a
+        # series of partially applied writes. No change to unrelated settings.
+        import configparser
+        with self.lock:
+            value=self.validate_curve(value)
+            expected=self.validate_curve(expected)
+            if value["mode"]=="directly" or expected["mode"]=="directly":
+                raise SelectionBlocked("Edycja krzywej wymaga trybu ogrzewania krzywą")
+            if self.pending is not None or self.curve_settings()!=expected:
+                raise SelectionBlocked("Ustawienia zmieniły się lub trwa polecenie; odśwież")
+            if value==expected:
+                return
+            target=Path(path).resolve(strict=True)
+            original=target.read_bytes()
+            stat=target.stat()
+            disk=configparser.ConfigParser(interpolation=None)
+            disk.read_string(original.decode("utf-8"))
+            live=self.g["config"]["SETTINGS"]
+            keys=("heatingcurve","heatingcurve_last","hcslope","hcpshift","hcamp","hcman")
+            if any(disk["SETTINGS"].get(k)!=live.get(k) for k in keys):
+                raise SelectionBlocked("Konfiguracja na dysku zmieniła się; odśwież")
+            changes={"heatingcurve":value["mode"],"heatingcurve_last":value["mode"],
+                     "hcslope":str(value["slope"]),"hcpshift":str(value["shift"]),
+                     "hcamp":str(value["gain"]),"hcman":",".join(str(v) for v in value["points"])}
+            before={k:live.get(k) for k in keys}
+            def replace_config(data,previous):
+                fd,tmp=tempfile.mkstemp(prefix=".curve-",dir=target.parent)
+                try:
+                    with os.fdopen(fd,"wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.chmod(tmp,stat.st_mode & 0o777)
+                    os.chown(tmp,stat.st_uid,stat.st_gid)
+                    if target.read_bytes()!=previous:
+                        raise SelectionBlocked("Plik konfiguracji zmienił się; odśwież")
+                    os.replace(tmp,target)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            import io
+            disk["SETTINGS"].update(changes)
+            buffer=io.StringIO()
+            disk.write(buffer)
+            updated=buffer.getvalue().encode("utf-8")
+            replace_config(updated,original)
+            try:
+                live.update(changes)
+                self.g["loadconfig"]()
+                if self.curve_settings()!=value:
+                    raise RuntimeError("curve configuration readback mismatch")
+            except Exception:
+                for k,v in before.items():
+                    if v is None:
+                        live.pop(k,None)
+                    else:
+                        live[k]=v
+                replace_config(original,updated)
+                self.g["loadconfig"]()
+                raise
+            self.learning.cancel()
+            self.learning_before=None
+            self.reg.reset()
+            # Core scheduled calculation applies new settings with native guards.
+            # Do not force a write during defrost/DHW or an unconfirmed transition.
+            self.energy.note_curve(value, time.time())
+            self.g["logging"].info("Heating curve settings saved from WWW v2")
+
+    def fresh_room_sensor(self,key,wall):
+        # Primary timestamp comes from the actual successful sensor read, not UI status age.
+        try:
+            row=self.g.get("_temp_primary",{}).get(key,{})
+            max_age=180
+            if row.get("src")=="ha" and "_hpi_ha_temp_max_age" in self.g:
+                max_age=self.g["_hpi_ha_temp_max_age"]()
+            if self.raw(key+"_status")!="ok" or not 0<=wall-self.number(row.get("ts"))<=max_age:
+                return None
+            value=self.number(row.get("value"))
+            return value if abs(value-self.number(self.raw(key)))<=0.11 else None
+        except (ValueError,TypeError,AttributeError):
+            return None
+
+    def observe_building(self,s,now):
+        # RAM only; use fresh room sensor and ordinary CO samples.
+        if not hasattr(self,"building_rates"):
+            self.building_rates=[]
+            self.building_previous=None
+        if s.dhw or s.defrost or s.override or s.error or not s.fresh:
+            self.building_previous=None
+            return
+        wall=time.time()
+        indoor=self.fresh_room_sensor("intemp",wall)
+        outdoor=self.fresh_room_sensor("outtemp",wall)
+        if indoor is None or outdoor is None or not -10<indoor<45 or not -50<outdoor<50:
+            self.building_previous=None
+            return
+        previous=self.building_previous
+        self.building_previous=(now,indoor,outdoor)
+        if previous is None:
+            return
+        elapsed=now-previous[0]
+        if not 0<elapsed<=self.MAX_AGE or abs(indoor-previous[1])>1:
+            return
+        self.building_rates.append((elapsed,indoor-previous[1],indoor-outdoor))
+        self.building_rates=self.building_rates[-120:]
+
+    def building_summary(self):
+        rows=getattr(self,"building_rates",[])
+        seconds=sum(x[0] for x in rows)
+        return {"samples":len(rows),"coverage_seconds":seconds,
+                "room_trend_k_h":3600*sum(x[1] for x in rows)/seconds if seconds>=900 else None,
+                "indoor_outdoor_delta":sum(x[0]*x[2] for x in rows)/seconds if seconds else None}
+
+    def diagnostic_summary(self):
+        sd=self.storage_diagnostics()
+        warnings=[]
+        if sd.get("disk_error"):
+            warnings.append("Brak odczytu dysku")
+        if sd.get("disk_total_bytes") and sd.get("disk_free_bytes",0)/sd["disk_total_bytes"]<0.1:
+            warnings.append("Mniej niż 10% wolnego miejsca")
+        if self.experiment_error:
+            warnings.append(self.experiment_error)
+        if self.fault:
+            warnings.append(self.display_reason(None,self.fault))
+        with self.frames_lock:
+            stamps={k:v[0] for k,v in self.frames.items()}
+        now=time.monotonic()
+        stale=[k for k in self.SIZES if k not in stamps or not 0<=now-stamps[k]<=self.MAX_AGE]
+        if stale:
+            warnings.append("Nieświeże ramki: "+", ".join(stale))
+        if self.pending and now>self.pending[2]:
+            warnings.append("Przekroczony czas potwierdzenia zapisu")
+        return {"warnings":warnings,"building":self.building_summary(),"insights":self.insights.summary(now)}
+
+    def storage_diagnostics(self):
+        """Read-only process and filesystem diagnostics; no history writes."""
+        result = {}
+        try:
+            import shutil
+            root = self.experiment_path.parent if self.experiment_path else Path(".")
+            usage = shutil.disk_usage(root)
+            result.update(disk_total_bytes=usage.total, disk_free_bytes=usage.free)
+            result["state_files"] = {p.name: p.stat().st_size for p in root.glob(".adaptive-*") if p.is_file() and not p.is_symlink()}
+        except OSError:
+            result["disk_error"] = True
+        for path, keys, multiplier in (("/proc/self/status", ("VmRSS", "VmHWM"), 1024),
+                                        ("/proc/self/io", ("write_bytes", "wchar"), 1)):
+            try:
+                for line in Path(path).read_text().splitlines():
+                    key, _, value = line.partition(":")
+                    if key in keys:
+                        result[key + "_bytes"] = int(value.split()[0]) * multiplier
+            except (OSError, ValueError, IndexError):
+                pass
+        try:
+            # Linux /proc starttime is clock ticks since boot, not wall time.
+            fields=Path("/proc/self/stat").read_text().rsplit(")",1)[1].split()
+            uptime=time.monotonic()-int(fields[19])/os.sysconf("SC_CLK_TCK")
+            if uptime>0:
+                result["uptime_seconds"]=round(uptime)
+                if uptime>=3600 and "write_bytes_bytes" in result:
+                    result["write_bytes_per_day"]=round(result["write_bytes_bytes"]*86400/uptime)
+            result["open_fds"]=max(0,len(os.listdir("/proc/self/fd"))-1)
+            result["threads"]=int(next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("Threads:")))
+        except (OSError,ValueError,IndexError,StopIteration):
+            pass
+        result["serial"]=dict(getattr(self,"g",{}).get("_hpi_serial_stats",{}))
+        return result
+
+    def view(self):
+        with self.lock:
+            capacity_live=None
+            try:
+                s,zone,curve,_=self.snapshot()
+                actual=s.mode
+                relay="1" if s.relay else "0"
+                blocker=self.activation_reason(s,zone,curve)
+                model=self.thresholds.model(s)
+                limit=ExperimentGuard.FREQUENCY_LIMITS.get((s.mode,s.relay))
+                guard=self.experiment_guard
+                valid=(blocker is None and self.pending is None and self.flag(self.raw("pch"))
+                       and self.gpio("heatdemandpin") and s.fresh and not (s.error or s.override or s.defrost or s.dhw))
+                state="unavailable"
+                seconds=None
+                if valid:
+                    if s.hz==s.requested_hz==0:
+                        state="idle"
+                    elif not s.heating or min(s.hz,s.requested_hz)<=0 or abs(s.hz-s.requested_hz)>guard.FREQUENCY_TOLERANCE:
+                        state="transition"
+                    elif limit is None:
+                        state="unknown_limit"
+                    else:
+                        saturated=min(s.hz,s.requested_hz)>=limit-guard.LIMIT_TOLERANCE
+                        deficit=s.target-s.supply_temp>=guard.cfg["water_gap"]
+                        state=("limited" if saturated else "modulating")+("_shortfall" if deficit else "_sufficient")
+                    if (self.control=="experiment" and guard.previous is not None
+                            and guard.previous[1:3]==(s.mode,s.relay)
+                            and abs(guard.previous[3]-s.target)<=.25
+                            and guard.capacity_state==state
+                            and 0<=s.now-guard.previous[0]<=guard.MAX_GAP):
+                        seconds=guard.capacity_seconds
+                capacity_live={"fact":s.hz,"fset":s.requested_hz,"limit_hz":limit,
+                               "utilization_pct":100*s.hz/limit if limit and valid else None,
+                               "deficit_k":s.target-s.supply_temp if valid else None,
+                               "state":state,"state_pl":self.CAPACITY_NAMES[state],"state_seconds":seconds}
+                if blocker is not None or self.pending is not None or not self.flag(self.raw("pch")) or not self.gpio("heatdemandpin"):
+                    model["start_eta_min"]=model["stop_eta_min"]=None
+            except InactiveCircuit as e:
+                actual=relay=zone=curve=model=None
+                blocker=str(e)
+            except Exception:
+                actual=relay=zone=curve=model=None
+                blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
+            if self.pending is not None:
+                blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
+            return dict(self.status,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
+                        risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
+                        ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
+                        fault_pl=self.display_reason(None,self.fault) if self.fault else None,
+                        auto_resume_pending=self.resume_requested and getattr(self,"resume_mode",None)!="experiment",
+                        experiment_resume_pending=self.resume_requested and getattr(self,"resume_mode",None)=="experiment",owner_storage_error=self.resume_error,threshold_model=model,
+                        heater=self.heater_view(),curve_settings=self.curve_settings(),learning=self.learning.summary(),hysteresis=self.observer.summary(),
+                        experiment={"counts":self.experiment_counts(),"levels":[m+("+FLimit" if l else " / OFF") for m,l in self.EXPERIMENT_LEVELS],
+                                    "per_level":self.EXPERIMENT_CYCLES,"since":self.experiment_since,
+                                    "resume_available":self.experiment_saved and self.control!="experiment",
+                                    "initial":self.experiment_initial,"storage_error":self.experiment_error,"guard":self.guard_view(),
+                                    "continuous":self.experiment_continuous,"continuous_seconds":self.continuous_trial.seconds,
+                                    "continuous_reason":self.continuous_trial.reason,
+                                    "checkpoint_seconds":(getattr(self,"partial_saved",None) or {}).get("seconds",0),
+                                    "restoring_window":self.continuous_trial.resume_record is not None,
+                                    "windows":self.experiment_windows,
+                                    "continuous_stats":self.continuous_trial.stats})
+
+# ADAPTIVE CURVE 0.4 SHADOW ONLY
+"""Adaptive Curve 0.4 — read-only research, no actuator or persistence access.
+
+Can be embedded in the reference Runtime by patch_runtime_shadow.py. Never
+changes the native hcurve, confirmed R101, configuration or demand.
+"""
+import bisect as _ac03_bisect
+import math as _ac03_math
+import time as _ac03_time
+
+_AC03_BOUNDS = (-15, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 15)
+
+
+def _ac03_num(x):
+    return type(x) in (float, int) and _ac03_math.isfinite(x)
+
+
+def _ac03_points(points):
+    if not isinstance(points, (tuple, list)) or len(points) != 14:
+        raise ValueError('14 manual bands required')
+    if any(not _ac03_num(x) or not 0 <= x <= 65 for x in points):
+        raise ValueError('invalid manual band')
+    return tuple(float(x) for x in points)
+
+
+def _ac03_raw_band(outside):
+    if not _ac03_num(outside) or not -50 <= outside <= 50:
+        raise ValueError('invalid outdoor temperature')
+    return _ac03_bisect.bisect_right(_AC03_BOUNDS, outside)
+
+
+class CurveBandShadow:
+    """Virtual band selection only. Native target is never altered or acknowledged."""
+    def __init__(self, margin=.1, up=120, down=180, max_gap=65, raw_cap=None):
+        if not all(_ac03_num(v) for v in (margin, up, down, max_gap)) or not (
+                0 <= margin < 1 and up > 0 and down > 0 and max_gap > 0):
+            raise ValueError('invalid shadow policy')
+        if raw_cap is not None and (not _ac03_num(raw_cap) or raw_cap < max(up, down)):
+            raise ValueError('invalid raw persistence cap')
+        self.margin, self.up, self.down, self.max_gap = margin, up, down, max_gap
+        self.raw_cap = raw_cap
+        self.reset()
+
+    def reset(self):
+        self.context = self.band = self.last = self.pending = self.since = None
+        self.source_since = self.last_source = None
+        self.virtual = None
+        self.clear_raw_candidate()
+
+    def clear_raw_candidate(self):
+        self.raw_pending = self.raw_since = self.raw_source_since = None
+
+    def clear_candidate(self):
+        self.pending = self.since = self.source_since = None
+
+    def block(self, reason, *, reseed=False):
+        if reseed:
+            self.reset()
+        else:
+            self.clear_candidate()
+            self.clear_raw_candidate()
+        return {'reason': reason, 'shadow_target': self.virtual, 'candidate': None,
+                'write_authorized': False}
+
+    def step(self, now, outside, points, *, source_stamp, context, eligible):
+        if not _ac03_num(now) or (self.last is not None and now <= self.last):
+            return self.block('invalid_or_duplicate_clock')
+        gap = self.last is not None and now-self.last > self.max_gap
+        self.last = now
+        if eligible is not True:
+            return self.block('blocked')
+        try:
+            points = _ac03_points(points)
+            raw_idx = _ac03_raw_band(outside)
+        except (ValueError, TypeError):
+            return self.block('invalid_curve', reseed=True)
+        if not _ac03_num(source_stamp):
+            return self.block('invalid_source', reseed=True)
+        # Use the validated configured manual table; this is virtual only.
+        ctx = (context, points)
+        if self.context != ctx or gap or self.band is None:
+            self.context, self.band, self.virtual = ctx, raw_idx, points[raw_idx]
+            self.last_source = source_stamp
+            self.clear_candidate()
+            self.clear_raw_candidate()
+            return self._result('reseed_after_gap' if gap else 'seed', raw_idx, raw_idx)
+        if self.last_source is not None and source_stamp < self.last_source:
+            return self.block('source_clock_reversed', reseed=True)
+        self.last_source = source_stamp
+        # Escape a persistent mismatch even inside the Schmitt deadband.
+        # Cap counts only uninterrupted eligible observations of the SAME raw
+        # band and requires a newer original outdoor sample (not a cache read).
+        if points[raw_idx] == self.virtual:
+            self.clear_raw_candidate()
+        elif self.raw_pending != raw_idx:
+            self.raw_pending, self.raw_since = raw_idx, now
+            self.raw_source_since = source_stamp
+        dest = self.band
+        while dest > 0 and outside < _AC03_BOUNDS[dest-1]-self.margin:
+            dest -= 1
+        while dest < len(_AC03_BOUNDS) and outside >= _AC03_BOUNDS[dest]+self.margin:
+            dest += 1
+        want = points[dest]
+        changed = False
+        if want == self.virtual:
+            self.band = dest
+            self.clear_candidate()
+            reason = 'hold_band'
+        else:
+            if dest != self.pending:
+                self.pending, self.since, self.source_since = dest, now, source_stamp
+            hold = self.up if want > self.virtual else self.down
+            # Distinct primary outdoor observation required; elapsed time alone
+            # cannot authorize a virtual transition.
+            changed = now-self.since >= hold and source_stamp > self.source_since
+            reason = 'shadow_band_changed' if changed else 'waiting_for_persistence'
+        if (not changed and self.raw_cap is not None and self.raw_pending is not None
+                and now-self.raw_since >= self.raw_cap
+                and source_stamp > self.raw_source_since):
+            dest, want = raw_idx, points[raw_idx]
+            changed, reason = True, 'raw_persistence_cap'
+        if changed:
+            self.band, self.virtual = dest, want
+            self.clear_candidate()
+            self.clear_raw_candidate()
+        return self._result(reason, raw_idx, dest, candidate=want if changed else None)
+
+    def _result(self, reason, raw_idx, dest, candidate=None):
+        return {'reason': reason, 'raw_band': raw_idx, 'candidate_band': dest,
+                'shadow_band': self.band, 'shadow_target': self.virtual,
+                'candidate': candidate, 'write_authorized': False}
+
+
+def _ac03_observe(runtime, now):
+    """Called under Runtime.lock by tick. Does not use any existing writers."""
+    try:
+        if not hasattr(runtime, '_ac03_shadow'):
+            runtime._ac03_shadow = CurveBandShadow(raw_cap=300)
+            runtime._ac03_comparators = {
+                'time_only': CurveBandShadow(margin=0),
+                'hysteresis_unbounded': CurveBandShadow(),
+            }
+            runtime._ac03_frames = None
+        shadow = runtime._ac03_shadow
+        comparators = runtime._ac03_comparators
+        def publish(result, **meta):
+            runtime._ac03_status = dict(result, **meta, observed_at=now,
+                                        diagnostic_only=True)
+        def stop(reason, reseed=False, **meta):
+            variants = {k:v.block(reason, reseed=reseed) for k,v in comparators.items()}
+            publish(shadow.block(reason, reseed=reseed), variants=variants, **meta)
+        with runtime.frames_lock:
+            frames = dict(runtime.frames)
+        sample, zone, native, _ = runtime.snapshot(frames)
+        stamps = tuple(frames[k][0] for k in ('R101', 'R141', 'R201', 'R241'))
+        if runtime._ac03_frames is not None and not all(
+                a > b for a,b in zip(stamps, runtime._ac03_frames)):
+            stop('no_new_complete_frame_set')
+            return
+        runtime._ac03_frames = stamps
+        if runtime.control != 'auto' or zone != 'normal':
+            stop('wrong_owner_or_zone', True)
+            return
+        cfg = runtime.curve_settings()
+        if not isinstance(cfg, dict) or cfg.get('mode') != 'manual' or runtime.g.get('heatingcurve') != 'manual':
+            stop('not_manual_curve', True)
+            return
+        points = _ac03_points(cfg['points'])
+        # The native manual calculator indexes hcman, not the editor object.
+        # Refuse disagreement with the actual in-memory curve table.
+        actual_points = _ac03_points([float(x) for x in runtime.g['hcman']])
+        if points != actual_points:
+            stop('curve_config_mismatch', True)
+            return
+        # Copy the primary row before validating it, so a change of source or
+        # timestamp with the same temperature cannot mix generations.
+        row = dict(runtime.g['_temp_primary']['outtemp'])
+        outdoor = runtime.fresh_room_sensor('outtemp', _ac03_time.time())
+        if outdoor is None:
+            stop('outdoor_stale', True)
+            return
+        raw = points[_ac03_raw_band(outdoor)]
+        meta = {'raw_base': raw, 'native_curve': native, 'confirmed_r101': sample.target,
+                'outside': outdoor, 'two': sample.supply_temp, 'twi': sample.return_temp,
+                'fact': sample.hz, 'fset': sample.requested_hz}
+        if (sample.fresh is not True or sample.heating is not True or
+                not runtime.flag(runtime.raw('pch')) or not runtime.gpio('heatdemandpin') or
+                any(flag is not False for flag in (sample.defrost, sample.dhw, sample.override)) or
+                type(sample.error) is not int or sample.error != 0 or
+                runtime.pending is not None):
+            stop('protected_or_pending', **meta)
+            return
+        if not all(_ac03_num(x) for x in (sample.hz, sample.requested_hz, native, sample.target)):
+            stop('invalid_readback', **meta)
+            return
+        if min(sample.hz, sample.requested_hz) <= 0:
+            stop('not_running', **meta)
+            return
+        if abs(raw-native) > .11 or abs(native-sample.target) > .11:
+            stop('native_target_not_confirmed', **meta)
+            return
+        # fresh_room_sensor validates original timestamp/status; recheck source
+        # and value after snapshot to avoid mixing sensor generations.
+        if row.get('src') not in ('ds18b', 'ha', 'tao') or abs(float(row['value'])-outdoor) > .11:
+            stop('source_changed_or_unknown', True, **meta)
+            return
+        stamp = float(row['ts'])
+        if (runtime.fresh_room_sensor('outtemp', _ac03_time.time()) != outdoor
+                or dict(runtime.g['_temp_primary']['outtemp']) != row):
+            stop('source_changed_or_unknown', True, **meta)
+            return
+        context = (runtime.control, zone, cfg['mode'], row['src'],
+                   str(runtime.g.get('outsidetemp', '')), str(runtime.g.get('outsidesensor', '')),
+                   cfg['slope'],cfg['shift'],cfg['gain'])
+        result = shadow.step(now, outdoor, points, source_stamp=stamp,
+                             context=context, eligible=True)
+        variants = {k:v.step(now, outdoor, points, source_stamp=stamp,
+                            context=context, eligible=True) for k,v in comparators.items()}
+        publish(result, variants=variants, policy='hysteresis_0.1K_cap_300s', **meta)
+    except Exception:
+        # This observer must never stop the existing regulator or serial path.
+        try:
+            runtime._ac03_shadow.reset()
+            for v in getattr(runtime, '_ac03_comparators', {}).values():
+                v.reset()
+            runtime._ac03_status = {'reason':'observer_unavailable', 'observed_at':now,
+                                    'write_authorized':False, 'diagnostic_only':True}
+        except Exception:
+            pass
+
+
+def _ac03_view(runtime):
+    try:
+        value = dict(runtime._ac03_status)
+        age = _ac03_time.monotonic()-value['observed_at']
+        if not 0 <= age <= 65:
+            raise ValueError('stale')
+        value['age_s'] = round(age, 1)
+        return value
+    except Exception:
+        return {'reason':'no_recent_observation', 'write_authorized':False,
+                'diagnostic_only':True}
+
+# ADAPTIVE CURVE SHADOW REPORT — RAM only; never used as control input.
+from collections import deque as _ac04_deque
+_AC04_VALID = frozenset(('seed','reseed_after_gap','hold_band',
+                        'waiting_for_persistence','shadow_band_changed','raw_persistence_cap'))
+_AC04_RESEED = frozenset(('seed','reseed_after_gap'))
+_AC04_FIELDS = ('raw_base','native_curve','confirmed_r101','outside','two','twi','fact','fset')
+_AC04_SERIES = ('native_curve','shadow','time_only','hysteresis_unbounded')
+_AC04_MAX = 2880
+_AC04_SECONDS = 86400
+_AC04_GAP = 65
+
+
+def _ac04_value(v):
+    return float(v) if _ac03_num(v) else None
+
+
+class CurveShadowReport:
+    """Compare the same eligible adjacent samples; no inferred avoided writes."""
+    def __init__(self):
+        self.rows = _ac04_deque(maxlen=_AC04_MAX)
+
+    def add(self, now, wall, status):
+        if not (_ac03_num(now) and _ac03_num(wall)):
+            return
+        if self.rows and now <= self.rows[-1]['mono']:
+            return
+        while self.rows and now-self.rows[0]['mono'] > _AC04_SECONDS:
+            self.rows.popleft()
+        s = status if isinstance(status, dict) and status.get('observed_at') == now else {}
+        reason = s.get('reason') if isinstance(s.get('reason'), str) else 'no_recent_observation'
+        row = dict(mono=now, at=wall, reason=reason)
+        row.update({k:_ac04_value(s.get(k)) for k in _AC04_FIELDS})
+        vs = s.get('variants')
+        vs = vs if isinstance(vs,dict) else {}
+        results = {'shadow':s}
+        results.update({k:vs.get(k) for k in ('time_only','hysteresis_unbounded')})
+        valid = all(row[k] is not None for k in ('raw_base','native_curve','confirmed_r101','outside'))
+        valid = valid and abs(row['raw_base']-row['native_curve'])<=.11 and abs(row['native_curve']-row['confirmed_r101'])<=.11
+        reseed = False
+        for key, val in results.items():
+            val = val if isinstance(val,dict) else {}
+            r = val.get('reason')
+            v = _ac04_value(val.get('shadow_target'))
+            ok = isinstance(r,str) and r in _AC04_VALID and v is not None and val.get('write_authorized') is False
+            row[key] = v if ok else None
+            row[key+'_candidate'] = _ac04_value(val.get('candidate')) if ok else None
+            row[key+'_reason'] = r if isinstance(r,str) else 'no_recent_observation'
+            valid = valid and ok
+            reseed = reseed or (isinstance(r,str) and r in _AC04_RESEED)
+        row['eligible'] = bool(valid)
+        row['reseed'] = bool(reseed)
+        if not valid:
+            for k in ('shadow','time_only','hysteresis_unbounded'):
+                row[k] = row[k+'_candidate'] = None
+        self.rows.append(row)
+
+    def summary(self, now):
+        rows = [r for r in self.rows if 0 <= now-r['mono'] <= _AC04_SECONDS]
+        changes = {k:0 for k in _AC04_SERIES}
+        paired = covered = 0.0
+        blocked = {}
+        events = []
+        prev = None
+        bins = {}
+        for r in rows:
+            if prev is not None:
+                dt = r['mono']-prev['mono']
+                if 0 < dt <= _AC04_GAP:
+                    covered += dt
+                    if prev['eligible'] and r['eligible'] and not r['reseed']:
+                        paired += dt
+                        for k in _AC04_SERIES:
+                            if r[k] != prev[k]:
+                                changes[k] += 1
+                    elif not prev['eligible'] and not r['eligible'] and prev['reason']==r['reason']:
+                        blocked[r['reason']] = blocked.get(r['reason'],0)+dt
+            changed = prev is None or r['reason']!=prev['reason'] or r['eligible']!=prev['eligible']
+            changed = changed or any(r[k+'_candidate'] is not None for k in ('shadow','time_only','hysteresis_unbounded'))
+            if changed:
+                events.append({k:v for k,v in r.items() if k!='mono'})
+            # Last sampled value in a well-covered, eligible 5-minute bin.
+            slot = int(r['mono']//300)
+            if slot not in bins:
+                bins[slot] = [r, r, r['eligible']]
+            else:
+                z = bins[slot]
+                z[2] = z[2] and r['eligible'] and not r['reseed'] and 0 < r['mono']-z[1]['mono'] <= _AC04_GAP
+                z[1] = r
+            prev = r
+        chart = []
+        for slot,(first,last,ok) in sorted(bins.items()):
+            # Partial trailing and leading windows are not complete.
+            ok = ok and last['mono']-first['mono'] >= 230 and (slot+1)*300 <= now
+            chart.append(dict(slot=slot,at=last['at'],
+                              age_min=round((now-last['mono'])/60,2),
+                              **{k:last[k] if ok else None for k in
+                                 ('raw_base','native_curve','confirmed_r101','shadow','time_only','hysteresis_unbounded')}))
+        span = rows[-1]['mono']-rows[0]['mono'] if rows else 0
+        return dict(available=bool(rows), retention='ram_only', retention_hours=24,
+                    sample_limit=_AC04_MAX, samples=len(rows),
+                    eligible_samples=sum(r['eligible'] for r in rows),
+                    since=rows[0]['at'] if rows else None,
+                    last_at=rows[-1]['at'] if rows else None,
+                    current_age_s=round(now-rows[-1]['mono'],1) if rows else None,
+                    paired_seconds=round(paired,1), covered_seconds=round(covered,1),
+                    gap_seconds=round(max(0,span-covered),1),
+                    excluded_covered_seconds=round(max(0,covered-paired),1),
+                    changes=changes, blocked_seconds={k:round(v,1) for k,v in blocked.items()},
+                    events=events[-60:], chart=chart[-289:],
+                    diagnostic_only=True,write_authorized=False)
+
+
+def _ac04_record(runtime, now):
+    try:
+        if not hasattr(runtime,'_ac04_history'):
+            runtime._ac04_history = CurveShadowReport()
+        runtime._ac04_history.add(now,_ac03_time.time(),getattr(runtime,'_ac03_status',None))
+    except Exception:
+        pass
+
+
+def _ac04_report(runtime):
+    try:
+        h = getattr(runtime,'_ac04_history',None)
+        return (h if h is not None else CurveShadowReport()).summary(_ac03_time.monotonic())
+    except Exception:
+        return {'available':False,'reason':'report_unavailable','retention':'ram_only',
+                'diagnostic_only':True,'write_authorized':False}
