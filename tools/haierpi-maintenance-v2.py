@@ -32,8 +32,6 @@ GUARD=Path('/usr/local/sbin/haierpi-maintenance-guard')
 DIR=Path('/var/lib/haierpi-maintenance-v2')
 HELPER=DIR/'base.py'
 PLAN=DIR/'plan.json'
-CANDIDATE=DIR/'candidate.py'
-ORIGINAL=DIR/'original.py'
 LOG=DIR/'apply.log'
 MAIN=Path('/opt/haier/main.py')
 V1_SHA='4e123eb7acbed0c264f41b6a73b655d195655f8c92517899fa41de875c4bdcb6'
@@ -88,10 +86,15 @@ def atomic(path,raw,mode=0o600):
         if os.path.exists(tmp):os.unlink(tmp)
 
 @contextlib.contextmanager
-def lock():
+def lock(wait=0):
     fd=os.open(DIR/'lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    deadline=time.monotonic()+wait
     try:
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        while True:
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+            except BlockingIOError:
+                need(time.monotonic()<deadline,'maintenance_lock_busy')
+                time.sleep(.1)
         yield
     finally:os.close(fd)
 
@@ -229,6 +232,14 @@ def plan_status():
 
 def store(p):atomic(PLAN,encoded(p))
 
+def plan_files(i):
+    pid=i.get('id')
+    need(hexval(pid,32),'invalid_plan_id')
+    folder=DIR/('plan-'+pid)
+    st=folder.lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077,'unsafe_plan_dir')
+    return folder/'original.py',folder/'candidate.py'
+
 def validate_candidate(raw):
     need(len(raw)<=MAX_MAIN,'candidate_size')
     subprocess.run(['/opt/haier/env/bin/python','-I','-B','-c','import sys;compile(sys.stdin.buffer.read(),"candidate_main.py","exec")'],
@@ -242,8 +253,12 @@ def make_stage(raw,candidate,details):
                    old_main_sha256=sha(raw),new_main_sha256=sha(candidate),**details)
     digest=sha(encoded(immutable))
     p=dict(state='staged',immutable=immutable,digest=digest,approval='APPLY:'+digest[:16])
-    # Publish plan only after both exact byte copies are committed.
-    atomic(ORIGINAL,raw);atomic(CANDIDATE,candidate);store(p)
+    # Each staged pair is immutable; an interrupted staging cannot overwrite
+    # the previous plan's exact rollback bytes. Bound the total retained pairs.
+    need(sum(1 for x in DIR.iterdir() if x.name.startswith('plan-'))<16,'plan_archive_limit')
+    (DIR/('plan-'+immutable['id'])).mkdir(mode=0o700)
+    original_path,candidate_path=plan_files(immutable)
+    atomic(original_path,raw);atomic(candidate_path,candidate);store(p)
     return p
 
 def stage(ref,pin):
@@ -269,12 +284,12 @@ def revert_stage(pid):
     with lock():
         p=plan_status();i=p.get('immutable',{})
         need(p.get('state')=='applied' and i.get('id')==pid,'applied_plan_required')
-        raw=checked(MAIN,MAX_MAIN);original=checked(ORIGINAL,MAX_MAIN)
+        raw=checked(MAIN,MAX_MAIN);original=checked(plan_files(i)[0],MAX_MAIN)
         need(sha(raw)==i['new_main_sha256'] and sha(original)==i['old_main_sha256'],'rollback_source_changed')
         return make_stage(raw,original,dict(description='Revert exact applied plan '+pid,rollback_of=pid,modules=[]))
 
-def safe_idle(b):
-    inv=b.require_idle()
+def safe_idle(b,idle_check=None):
+    inv=(idle_check or b.require_idle)()
     d=panel_get('/v2/api/state',1024*1024)
     a=d.get('adaptive',{});c=d.get('controls',{});v=d.get('values',{});f=d.get('frames',{})
     need(d.get('control_ready') is True and a.get('ready') is True and a.get('control')=='auto'
@@ -291,7 +306,8 @@ def verify_plan(p,pid,digest,state):
     i=p.get('immutable',{})
     need(p.get('state')==state and i.get('id')==pid and p.get('digest')==digest and sha(encoded(i))==digest,'plan_mismatch_or_replay')
     need(0<=time.time()-i['created']<=86400,'plan_expired')
-    raw=checked(ORIGINAL,MAX_MAIN);candidate=checked(CANDIDATE,MAX_MAIN)
+    original_path,candidate_path=plan_files(i)
+    raw=checked(original_path,MAX_MAIN);candidate=checked(candidate_path,MAX_MAIN)
     need(sha(raw)==i['old_main_sha256'] and sha(candidate)==i['new_main_sha256'] and checked(MAIN,MAX_MAIN)==raw,'live_or_staged_bytes_changed')
     return raw,candidate
 
@@ -306,7 +322,9 @@ def launch(pid,digest,token):
             return dict(state='deferred',reason=str(e)[:240],plan_id=pid,files_changed=False)
         p['state']='queued';p['queued_at']=time.time();p.pop('approval',None);store(p)
         try:
-            with open(LOG,'wb') as f:
+            if LOG.exists() or LOG.is_symlink():checked(LOG,1024*1024)
+            logfd=os.open(LOG,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+            with os.fdopen(logfd,'wb') as f:
                 child=subprocess.Popen([sys.executable,'-I',str(NEW),'--apply-worker',pid,digest],
                      stdin=subprocess.DEVNULL,stdout=f,stderr=f,start_new_session=True,
                      close_fds=True,env={'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','LANG':'C'})
@@ -316,7 +334,7 @@ def launch(pid,digest,token):
 
 def worker(pid,digest):
     # This entry is local-only; SSH users cannot choose argv or worker paths.
-    with lock():
+    with lock(15):
         p=plan_status()
         try:
             raw,candidate=verify_plan(p,pid,digest,'queued')
@@ -330,16 +348,7 @@ def worker(pid,digest):
                     p['state']='deferred';p['reason']=str(e)[:240];return
                 p['state']='running';p['started_at']=time.time();store(p)
                 native_idle=b.require_idle
-                def guard():
-                    inv=native_idle()
-                    d=panel_get('/v2/api/state',1024*1024)
-                    a=d.get('adaptive',{});c=d.get('controls',{});v=d.get('values',{})
-                    need(d.get('control_ready') is True and a.get('control')=='auto' and a.get('ready') is True
-                         and a.get('pending') is False and c.get('pch')=='on' and c.get('pdhw')=='off'
-                         and v.get('defrost') is False,'panel_changed_before_restart')
-                    need(b.invocation()==inv,'service_changed_before_restart')
-                    return inv
-                b.require_idle=guard
+                b.require_idle=lambda:safe_idle(b,native_idle)
                 b.install(raw,candidate,st)
                 need(checked(MAIN,MAX_MAIN)==candidate,'installed_hash_mismatch')
                 p['state']='applied';p['main_sha256']=sha(candidate)
@@ -369,6 +378,8 @@ def install():
     need('SSH_ORIGINAL_COMMAND' not in os.environ,'local_install_only')
     selftest();localdir()
     need(sha(checked(OLD,MAX_MAIN))==V1_SHA,'v1_checksum_mismatch')
+    st=NEW.parent.stat()
+    need(st.st_uid==0 and not st.st_mode&0o022,'unsafe_gateway_parent')
     old=checked(GUARD,4096)
     need(old in (GUARD_OLD,GUARD_NEW),'unexpected_guard_content')
     helper=fetch(BASE_REF,'tools/install-unified-shadow-v02.py',BASE_SHA,MAX_MAIN)
@@ -377,6 +388,7 @@ def install():
     raw=Path(__file__).read_bytes();compile(raw,str(NEW),'exec')
     if NEW.exists():need(checked(NEW,MAX_MAIN)==raw,'different_v2_gateway')
     else:atomic(NEW,raw,0o755)
+    need(NEW.stat().st_mode&0o100,'gateway_not_executable')
     current=info()
     # Smoke-check authenticated panel before changing dispatcher.
     p=panel_get('/v2/api/state',1024*1024)
