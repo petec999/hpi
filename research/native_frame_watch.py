@@ -28,7 +28,14 @@ SESSION_BYTES, TOTAL_BYTES, MAX_FILES = 16*1024*1024, 64*1024*1024, 8
 
 
 def finite(x):
-    return type(x) in (int, float) and math.isfinite(x)
+    try:
+        return type(x) in (int, float) and math.isfinite(x)
+    except OverflowError:
+        return False
+
+
+def signed12(x):
+    return (x - 4096 if x & 0x800 else x) / 10
 
 
 def decode(b):
@@ -49,7 +56,22 @@ def decode(b):
         "eev_word_candidate": ((o[4] & 255) << 8) | (o[5] >> 8),
         "a57_hours_candidate": ((h[8] & 255) << 8) | (h[9] >> 8),
         "a58_hours_candidate": ((h[9] & 255) << 8) | (h[10] >> 8),
+        "r144_high": h[3] >> 8, "a50_raw_candidate": h[3] & 255,
+        "a51_raw_candidate": ((h[4] >> 8 & 15) << 8) | (h[4] & 255),
+        "a52_c_candidate": signed12(((h[4] >> 12) << 8) | (h[5] >> 8)),
         "r155": h[14], "r156": h[15], "r241": o[0],
+        "r242": o[1], "r243_high": o[2] >> 8,
+        "active_error_raw": h[0] & 255, "outdoor_error_raw": o[0] & 255,
+        "outdoor_archive_candidate": [o[19] >> 8, o[19] & 255, o[20] >> 8],
+        "twi_c": (((h[5] & 15) << 8) | (h[6] >> 8)) / 10,
+        "two_c": (((h[5] >> 4 & 15) << 8) | (h[6] & 255)) / 10,
+        "tao_c": signed12(o[12] & 4095),
+        "tdef_c": signed12(((o[12] >> 12) << 8) | (o[13] >> 8)),
+        "toil_c_candidate": signed12(((o[13] & 15) << 8) | (o[14] >> 8)),
+        "compressor_current_a": (o[15] >> 8) * 0.2,
+        "compressor_voltage_v": (o[15] & 255) * 4,
+        "pd_target_gauge_bar_candidate": (o[5] & 255) * 0.2,
+        "ps_target_gauge_bar_candidate": (o[8] >> 8) * 0.2,
         "flimit_native_candidate": bool(h[14] & 0x10),
         "pd_gauge_bar_candidate": (o[6] >> 8) * 0.2,
         "ps_gauge_bar_candidate": (o[8] & 255) * 0.2,
@@ -65,8 +87,10 @@ def triggers(old, new):
               "a58_hours_candidate", "eev_high_candidate"):
         if a[k] != b[k]:
             out.append(k)
-    for k, mask in (("r155", 0x001f), ("r156", 0x0810),
-                    ("r241", 0x0800)):
+    for k, mask in (("r144_high", 0xff), ("r155", 0xffff),
+                    ("r156", 0xffff), ("r241", 0xffff),
+                    ("r242", 0xffff), ("r243_high", 0xff),
+                    ("active_error_raw", 0xff), ("a50_raw_candidate", 0xff)):
         if (a[k] ^ b[k]) & mask:
             out.append(k + "_mask")
     for k in ("freq_a_r243_low", "freq_b_r244_high"):
@@ -131,6 +155,11 @@ class Core:
             elif any(row["stamps"][k] < prev["stamps"][k] for k in BANKS):
                 self.gap(row, "bank_timestamp_regression")
                 prev = None
+            elif any(row["stamps"][k] == prev["stamps"][k] and
+                     row["banks"][k] != prev["banks"][k] for k in BANKS):
+                self.invalid += 1
+                self.gap(row, "bank_content_changed_without_timestamp")
+                return
             elif row["stamps"] == prev["stamps"]:
                 self.duplicates += 1
                 return
@@ -188,6 +217,9 @@ class Journal:
         self.pending_bytes = self.written = self.flushes = 0
         self.last_flush = time.monotonic()
         try:
+            st = os.fstat(self.lock)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+                raise OSError("unsafe research lock")
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             files = list(self.path.glob("capture-*.jsonl"))
             sizes = []
@@ -233,12 +265,17 @@ class Journal:
         self.last_flush = time.monotonic()
 
     def close(self, flush=True):
+        if self.fd is None:
+            return
         try:
             if flush:
                 self.flush(force=True)
         finally:
-            os.close(self.fd)
-            os.close(self.lock)
+            fd, self.fd = self.fd, None
+            try:
+                os.close(fd)
+            finally:
+                os.close(self.lock)
 
 
 class FrameWatch:
@@ -254,6 +291,7 @@ class FrameWatch:
         self.error = None
         self.seq = self.dropped = self.throttled = 0
         self.last_offer = None
+        self.queue_high_water = 0
         self.stats = {}
 
     def start(self):
@@ -306,6 +344,7 @@ class FrameWatch:
             pass
         try:
             self.q.put_nowait(row)
+            self.queue_high_water = max(self.queue_high_water, self.q.qsize())
             return True
         except queue.Full:
             self.dropped += 1
@@ -313,6 +352,7 @@ class FrameWatch:
 
     def _run(self):
         j = None
+        worker_cpu_start = time.thread_time()
         try:
             j = Journal(self.directory, self.session)
             core = Core(j.add)
@@ -333,8 +373,13 @@ class FrameWatch:
                               "duplicates": core.duplicates, "events": core.events,
                               "gaps": core.gaps, "ring_rows": len(core.ring),
                               "written_bytes": j.written, "flushes": j.flushes,
-                              "last_frame_wall": core.previous["wall"] if core.previous else None}
-            j.add({"kind": "end", "wall": time.time(), "stats": self.summary()})
+                              "last_frame_wall": core.previous["wall"] if core.previous else None,
+                              "last_frame_mono": core.previous["mono"] if core.previous else None,
+                              "active_window": core.active_until is not None,
+                              "worker_cpu_s": round(time.thread_time()-worker_cpu_start, 6)}
+            j.add({"kind": "end", "wall": time.time(),
+                   "window_incomplete": core.active_until is not None,
+                   "stats": self.summary()})
             j.close()
             j = None
             self.state = "complete"
@@ -351,9 +396,14 @@ class FrameWatch:
                     pass
 
     def summary(self):
+        last = self.stats.get("last_frame_mono")
+        age = time.monotonic()-last if last is not None else None
         return dict(self.stats, state=self.state, error=self.error,
                     session=self.session, dropped=self.dropped,
-                    throttled=self.throttled, queue_rows=self.q.qsize())
+                    throttled=self.throttled, queue_rows=self.q.qsize(),
+                    queue_high_water=self.queue_high_water, last_frame_age_s=age,
+                    source_fresh=self.state == "running" and age is not None
+                    and 0 <= age <= MAX_AGE_S)
 
     def close(self, timeout=5):
         """Only call from lifecycle/shutdown path, never a serial callback."""
