@@ -1,0 +1,841 @@
+{
+  "schema": 1,
+  "source": "Operator supplied complete compact D7 output from pinned read-only 720-bit scanner with EXPECTED_ON changed only in in-memory scan function globals, candidates and pre_bit_counts omitted intentionally; phase masks and raw ranges transcribed and popcounts independently checked",
+  "scanner": {
+    "commit": "1837c01900cf89cb85c2a52b9bb3564413a0dc9c",
+    "sha256": "1ab16a727f1fe791eba4102ba31bcfc2457f9dad773ea02fbe9982e901750672"
+  },
+  "meta": {
+    "complete_line_bytes": 16775806,
+    "sha256_complete_line_prefix": "458149d21d68c8eb9f1cfb3770dbf54bdba53341f93078daced44f89fb36e7b7",
+    "session": "c9f251d96b1f41dfb840a749fd0c207d",
+    "unique_stored_rows": 11550,
+    "header_wall": 1797245441.9307313,
+    "session_cap_bytes": 16777216,
+    "remaining_prefix_budget_bytes": 1410
+  },
+  "event": {
+    "ha_on_cet": "2026-12-14T16:11:39.610+01:00",
+    "ha_off_cet": "2026-12-14T16:16:15.333+01:00",
+    "on_bank_mono": 41767.019517414,
+    "native_duration_s": 276.081,
+    "ha_duration_s": 275.723,
+    "onset_uncertainty_s": 1.032,
+    "pre_s": 120,
+    "post_s": 90,
+    "onset_band_s": 1.5,
+    "bits_scanned": 720,
+    "observed_no_edges_bits": 565,
+    "phase_changed_bit_counts": {
+      "pre": 84,
+      "onset": 51,
+      "active": 144,
+      "end": 81,
+      "post": 102
+    },
+    "sample_count_per_bank": 474,
+    "bank_gap_counts": {
+      "R101": 0,
+      "R141": 0,
+      "R201": 0,
+      "R241": 0
+    },
+    "dense_background_seconds": {
+      "R101": 9890.5,
+      "R141": 9886,
+      "R201": 9885.3,
+      "R241": 9884.9
+    }
+  },
+  "registers": [
+    {
+      "register": 101,
+      "distinct_words": 1,
+      "range": [
+        "dd05",
+        "dd05"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 102,
+      "distinct_words": 1,
+      "range": [
+        "3c1e",
+        "3c1e"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 103,
+      "distinct_words": 1,
+      "range": [
+        "0000",
+        "0000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 104,
+      "distinct_words": 1,
+      "range": [
+        "dd01",
+        "dd01"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 105,
+      "distinct_words": 1,
+      "range": [
+        "dd64",
+        "dd64"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 106,
+      "distinct_words": 1,
+      "range": [
+        "641e",
+        "641e"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 141,
+      "distinct_words": 2,
+      "range": [
+        "0400",
+        "2400"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "2000",
+        "active": "0000",
+        "end": "2000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 142,
+      "distinct_words": 1,
+      "range": [
+        "0000",
+        "0000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 143,
+      "distinct_words": 1,
+      "range": [
+        "0050",
+        "0050"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 144,
+      "distinct_words": 1,
+      "range": [
+        "1a3e",
+        "1a3e"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 145,
+      "distinct_words": 1,
+      "range": [
+        "e000",
+        "e000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 146,
+      "distinct_words": 2,
+      "range": [
+        "d401",
+        "d411"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0010",
+        "end": "0010",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 147,
+      "distinct_words": 211,
+      "range": [
+        "2f2e",
+        "3710"
+      ],
+      "masks": {
+        "pre": "1f1f",
+        "onset": "1f07",
+        "active": "1fff",
+        "end": "06ff",
+        "post": "1f3f"
+      }
+    },
+    {
+      "register": 148,
+      "distinct_words": 225,
+      "range": [
+        "0001",
+        "1fff"
+      ],
+      "masks": {
+        "pre": "000f",
+        "onset": "0002",
+        "active": "1fff",
+        "end": "003f",
+        "post": "01ff"
+      }
+    },
+    {
+      "register": 149,
+      "distinct_words": 110,
+      "range": [
+        "0100",
+        "fe00"
+      ],
+      "masks": {
+        "pre": "0f00",
+        "onset": "0100",
+        "active": "ff00",
+        "end": "3f00",
+        "post": "ff00"
+      }
+    },
+    {
+      "register": 150,
+      "distinct_words": 1,
+      "range": [
+        "0400",
+        "0400"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 151,
+      "distinct_words": 1,
+      "range": [
+        "0408",
+        "0408"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 152,
+      "distinct_words": 1,
+      "range": [
+        "0600",
+        "0600"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 153,
+      "distinct_words": 1,
+      "range": [
+        "0000",
+        "0000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 154,
+      "distinct_words": 3,
+      "range": [
+        "0206",
+        "020b"
+      ],
+      "masks": {
+        "pre": "000e",
+        "onset": "0000",
+        "active": "000f",
+        "end": "000e",
+        "post": "000e"
+      }
+    },
+    {
+      "register": 155,
+      "distinct_words": 1,
+      "range": [
+        "0016",
+        "0016"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 156,
+      "distinct_words": 2,
+      "range": [
+        "c60c",
+        "c61c"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0010",
+        "active": "0000",
+        "end": "0010",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 201,
+      "distinct_words": 1,
+      "range": [
+        "0001",
+        "0001"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 241,
+      "distinct_words": 2,
+      "range": [
+        "0600",
+        "0e00"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0800",
+        "active": "0000",
+        "end": "0800",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 242,
+      "distinct_words": 1,
+      "range": [
+        "2900",
+        "2900"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 243,
+      "distinct_words": 8,
+      "range": [
+        "001e",
+        "0050"
+      ],
+      "masks": {
+        "pre": "003e",
+        "onset": "0000",
+        "active": "007f",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 244,
+      "distinct_words": 59,
+      "range": [
+        "1e00",
+        "5000"
+      ],
+      "masks": {
+        "pre": "3f0f",
+        "onset": "0002",
+        "active": "7f1f",
+        "end": "0016",
+        "post": "0007"
+      }
+    },
+    {
+      "register": 245,
+      "distinct_words": 2,
+      "range": [
+        "0000",
+        "0001"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0001",
+        "active": "0000",
+        "end": "0001",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 246,
+      "distinct_words": 4,
+      "range": [
+        "5177",
+        "d677"
+      ],
+      "masks": {
+        "pre": "0300",
+        "onset": "8400",
+        "active": "0000",
+        "end": "ae00",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 247,
+      "distinct_words": 84,
+      "range": [
+        "2401",
+        "8711"
+      ],
+      "masks": {
+        "pre": "0f00",
+        "onset": "5a10",
+        "active": "ff10",
+        "end": "ff00",
+        "post": "0f00"
+      }
+    },
+    {
+      "register": 248,
+      "distinct_words": 116,
+      "range": [
+        "9000",
+        "90fa"
+      ],
+      "masks": {
+        "pre": "001f",
+        "onset": "00e6",
+        "active": "00ff",
+        "end": "00f7",
+        "post": "003f"
+      }
+    },
+    {
+      "register": 249,
+      "distinct_words": 68,
+      "range": [
+        "2b12",
+        "2b78"
+      ],
+      "masks": {
+        "pre": "003f",
+        "onset": "0060",
+        "active": "007f",
+        "end": "003e",
+        "post": "007f"
+      }
+    },
+    {
+      "register": 250,
+      "distinct_words": 3,
+      "range": [
+        "0038",
+        "f038"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "f000",
+        "active": "f000",
+        "end": "0000",
+        "post": "f000"
+      }
+    },
+    {
+      "register": 251,
+      "distinct_words": 193,
+      "range": [
+        "0012",
+        "ff12"
+      ],
+      "masks": {
+        "pre": "3f03",
+        "onset": "4f00",
+        "active": "fff3",
+        "end": "dd00",
+        "post": "ff10"
+      }
+    },
+    {
+      "register": 252,
+      "distinct_words": 354,
+      "range": [
+        "01ea",
+        "ffed"
+      ],
+      "masks": {
+        "pre": "ff0f",
+        "onset": "0607",
+        "active": "ffff",
+        "end": "033e",
+        "post": "7fff"
+      }
+    },
+    {
+      "register": 253,
+      "distinct_words": 69,
+      "range": [
+        "0009",
+        "f00d"
+      ],
+      "masks": {
+        "pre": "0007",
+        "onset": "0007",
+        "active": "f03f",
+        "end": "0007",
+        "post": "107f"
+      }
+    },
+    {
+      "register": 254,
+      "distinct_words": 146,
+      "range": [
+        "000e",
+        "fe0e"
+      ],
+      "masks": {
+        "pre": "1f00",
+        "onset": "0000",
+        "active": "ff00",
+        "end": "0300",
+        "post": "ff00"
+      }
+    },
+    {
+      "register": 255,
+      "distinct_words": 1,
+      "range": [
+        "d4fa",
+        "d4fa"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 256,
+      "distinct_words": 70,
+      "range": [
+        "0150",
+        "174d"
+      ],
+      "masks": {
+        "pre": "0007",
+        "onset": "1605",
+        "active": "1f1f",
+        "end": "1107",
+        "post": "1f03"
+      }
+    },
+    {
+      "register": 257,
+      "distinct_words": 1,
+      "range": [
+        "0000",
+        "0000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 258,
+      "distinct_words": 1,
+      "range": [
+        "0000",
+        "0000"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 259,
+      "distinct_words": 1,
+      "range": [
+        "0806",
+        "0806"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 260,
+      "distinct_words": 1,
+      "range": [
+        "756e",
+        "756e"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 261,
+      "distinct_words": 1,
+      "range": [
+        "6fff",
+        "6fff"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    },
+    {
+      "register": 262,
+      "distinct_words": 1,
+      "range": [
+        "0f00",
+        "0f00"
+      ],
+      "masks": {
+        "pre": "0000",
+        "onset": "0000",
+        "active": "0000",
+        "end": "0000",
+        "post": "0000"
+      }
+    }
+  ],
+  "comparison": {
+    "d6_evidence": "docs/native-d6-evidence-2026-12-14.json",
+    "common_changed_registers": 15,
+    "common_pre_bits": 78,
+    "d6_only": 9,
+    "d7_only": 6,
+    "union_pre_bits": 93,
+    "conclusion": "All 84 D7 and 87 D6 observed pre-phase changed bits are within previously mapped numerical telemetry fields. No separate observed pre-defrost status flag in either 120s window. D7 extra bits in R147/R247/R252/R253 also numerical. No raw edge timestamps in compact D7 output; do not treat HA edges as native bank times."
+  },
+  "frequency_ha": {
+    "d6": {
+      "first_2hz_step_s": -89.154,
+      "first_30_s": -30.446,
+      "intermediate_dwell_s": 58.708
+    },
+    "d7": {
+      "first_2hz_step_s": -88.489,
+      "first_30_s": -29.759,
+      "intermediate_dwell_s": 58.73,
+      "first_channel_80_s": 34.088,
+      "second_channel_80_s": 57.796
+    },
+    "historical_examples": [
+      {
+        "event": "2026-12-14 06:24:06",
+        "from": 65,
+        "to": 63,
+        "first_step_lead_s": 89.501,
+        "step30_lead_s": 29.769
+      },
+      {
+        "event": "2026-12-14 07:36:46",
+        "from": 65,
+        "to": 63,
+        "first_step_lead_s": 89.199,
+        "step30_lead_s": 29.793
+      },
+      {
+        "event": "2026-12-12 07:19:32",
+        "from": 40,
+        "to": 38,
+        "first_step_lead_s": 88.838,
+        "step30_lead_s": 29.111
+      },
+      {
+        "event": "2026-12-12 09:46:01",
+        "from": 40,
+        "to": 38,
+        "first_step_lead_s": 88.835,
+        "step30_lead_s": 30.081
+      },
+      {
+        "event": "2026-12-12 13:20:32",
+        "from": 40,
+        "to": 38,
+        "first_step_lead_s": 89.143,
+        "step30_lead_s": 30.414
+      },
+      {
+        "event": "2026-12-12 17:38:43",
+        "from": 40,
+        "to": 38,
+        "first_step_lead_s": 88.817,
+        "step30_lead_s": 29.073
+      }
+    ]
+  },
+  "exploratory_replay": {
+    "source": "HA Recorder untruncated FACT-labelled frequency, defrost flag and R241 freshness, no native label correction",
+    "ranges_local": [
+      "2026-12-12 00:00–24:00",
+      "2026-12-14 04:36–11:40",
+      "2026-12-14 11:50–17:30"
+    ],
+    "rule": "While defrost OFF and fresh, previous frequency >=35 Hz drops exactly 2 Hz to >30 Hz and remains there for 40 observed seconds. At +40s issue diagnostic candidate; observe next 60s for native defrost start, otherwise false alarm if complete fresh OFF coverage, censored otherwise. Contiguous frequency segments required; no interpolation across gaps.",
+    "dec12": {
+      "starts": 8,
+      "hit": 4,
+      "false_alarm": 8,
+      "censored": 1
+    },
+    "dec14": {
+      "starts": 7,
+      "hit": 4,
+      "false_alarm": 7,
+      "censored": 0
+    },
+    "total": {
+      "starts": 15,
+      "hits": 8,
+      "false_alarms": 15,
+      "censored": 1,
+      "hit_lead_s_range": [
+        48.489,
+        49.501
+      ]
+    },
+    "limitations": "Post-hoc exploratory rule, Dec12 historical check not prospective validation; selected dates, no probability/actuation. D5 overlaps maintenance. 40s dwell uses only information available at signal time. Longer stable plateaus and ordinary modulation cause false alarms."
+  },
+  "quota": {
+    "state": "failed",
+    "reason": "OSError: research capture quota reached",
+    "last_report_accepted": 18264,
+    "last_report_written_bytes": 16700424,
+    "last_accepted_wall_cet": "2026-12-14T17:05:07.118+01:00",
+    "note": "Last report counters precede final flush; final complete-line prefix 16775806 bytes. This is a bounded disk-file quota, not out-of-memory. No recorder rearm."
+  },
+  "limitations": [
+    "One-second sample resolution; absence of observed flag is not proof of no internal flag",
+    "No sub-second physical timing, no independent physical actuator confirmation",
+    "Reported prefix hash is supplied by operator, not independently recomputed; full raw journal remains on host",
+    "D7 compact output intentionally omitted candidate edges; phase masks are complete",
+    "No production changes, no restart"
+  ]
+}
