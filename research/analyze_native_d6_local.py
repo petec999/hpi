@@ -57,7 +57,7 @@ def read_capture(path):
             if old:
                 need(old["banks"]==b and old["stamps"]==ts,"conflicting duplicate")
             else:
-                rows[r["seq"]]=r
+                rows[r["seq"]]={k:r[k] for k in ("seq","mono","wall","banks","stamps")}
     need(header and rows,"missing data")
     rows=sorted(rows.values(),key=lambda x:x["seq"])
     return rows,gaps,{"complete_line_bytes":len(raw),"sha256_complete_line_prefix":hashlib.sha256(raw).hexdigest(),
@@ -77,14 +77,6 @@ def vals(r):
     }
 def defrost(r):return bool(r["banks"]["R141"][0]&0x2000)
 def utc(t):return datetime.fromtimestamp(t,timezone.utc).isoformat(timespec="milliseconds")
-def edges(rows,key,base,limit=25):
-    result=[]; prev=None
-    for r in rows:
-        v=vals(r)[key]
-        if prev is None or v!=prev:
-            result.append([round(r["mono"]-base,3),v])
-            prev=v
-    return {"changes":max(0,len(result)-1),"values":result if len(result)<=limit else result[:limit//2]+result[-(limit-limit//2):],"truncated":len(result)>limit}
 def main():
     rows,gaps,meta=read_capture(PATH)
     onidx=[i for i in range(1,len(rows)) if not defrost(rows[i-1]) and defrost(rows[i])
