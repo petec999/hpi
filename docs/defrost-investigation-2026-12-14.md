@@ -313,3 +313,68 @@ Italian manual calls A49 "Capacità" (English 2019 manual says power), followed 
 
 ### Future validation priorities (design only; no monitor changes yet)
 Preserve raw bytes; independently label candidates and verified fields. Record naturally occurring events beyond defrost (including compressor stop/start, DHW transitions and ordinary demand changes), hourly counter rollover, R155 changes, current-vs-history error groups, source block freshness. Compare service display values to same-time capture rather than invent scales. No active stimulation, no direct bus access or changes in this research step. The prior 134-row capture remains complete.
+
+## Deep follow-up 08:39 CET — FLimit hardware feedback, frequency semantics, native hour rollover
+
+Scope: read-only native GET snapshots via existing haierpi_maintenance_registers, and untruncated HA recorder.get_history. No monitor, firmware, HA, Adaptive or control changes. All timestamps below CET on 2026-12-14.
+
+### R155 bit 4: candidate ATW-A01 CN23 input feedback (FLimit)
+
+Raw observations aligned against Recorder for binary_sensor.haierpi_flimiton and switch.haierpi_flimit_relay:
+| Local time | R155 | FLimit |
+|---|---|---|
+| 08:01:35 | 0006 | OFF |
+| 08:11:29 | 0006 | OFF |
+| 08:13:38.929 | not sampled | OFF→ON |
+| 08:21:29 | 0016 | ON |
+| 08:22:17 | 0016 | ON |
+| 08:36:32 | 0016 | ON |
+| 08:39:20 | 0016 | ON |
+
+The completed 07:36 defrost capture also had R155=0006 throughout its exposed rows. R155 XOR 0x0010 is a strong candidate for the native frequency-limit request/contact status, not a generic defrost flag. Recorder confirms unchanged Turbo preset, heating demand ON, cooling demand OFF, no defrost after 07:41:31, and curve target 31°C around the FLimit edge. No raw sample at the actual 08:13:38 edge; its timing is bracketed, not exact. Need independent ON→OFF and further naturally occurring OFF→ON observations before assigning semantics. It may be a derived limit-applied state, not literal physical contact feedback. R155 other bits remain unassigned.
+
+Independent references:
+- Manufacturer ATW SYJS-2021.B manual, printed p132 (PDF zero-based index 133, screenshot inspected): https://www.haier-ac.pl/wp-content/uploads/materialy/instrukcje/pompy_ciepla/2023_haier_instrukcja_serwisowa_pompa_ciepla_super_aqua_co_cwu.pdf#page=134 . ATW-A01 CN20 cooling, CN21 heating, CN22 DHW, CN23 frequency limitation, CN24 alarm/stop, CN17 reserved makeup water. CN23 asserts a reduction in maximum working frequency by 50%. This does not provide raw-register masks.
+- Original independent reverse engineering report lopr_pol post #16 (2023-12-09): https://www.elektroda.pl/rtvforum/topic3994059.html . Reports maximum frequencies for normal 40/80 Hz, quiet 40/65 Hz, turbo 45/90 Hz for 50%/100% settings. Parenthetical fan values not independently calibrated. These are reported observations, not guaranteed model-independent limits.
+- Original HaierPi source also hosted at https://gitea.haierpi.pl/haierpi/haierpi ; indexed README identifies AU082/AU162 with ATW-A01 and frequency-limit relay support. Direct Gitea fetch failed. Bartsz repository still 404; no new native masks obtained from that repository.
+- Do not infer neighboring R155 masks by pin order. Hypothesis only: R155 low may contain ATW external input/status flags; later natural CH/DHW/cooling/FLimit transitions can discriminate. Do not exercise alarm or safety contacts for experiments.
+
+Frequency after FLimit edge: Recorder actual-labeled fact averaged 60.954 Hz (49–65) in 3 minutes before edge; from 2–10 minutes after, mean 44.993 Hz (43–45). Target-labeled fset mean 60.919→44.989 Hz. This matches the independent Turbo 45-Hz restricted ceiling report. At 08:13:46.769 fact reached 45; fset reached 45 at 08:13:55.008 after successive steps (58,56,54,52,50,48,46,45). No action by investigator.
+
+### High-priority audit: actual vs target frequency may be reversed at native decoder layer
+
+The prior HPI frequency correction was at the MQTT array/index mapping layer, based on the upstream PyHaier semantic labels, not an independent hardware reference. Project source explicitly documents this:
+https://github.com/petec999/hpi/blob/feature/adaptive-learning/docs/COMPRESSOR_AND_REFRIGERANT_METRICS.md
+The bundled PyHaier GetCompInfo reports array [fset,fact,current,voltage,temp]. Upstream implementation (https://github.com/ktostam/PyHaier/blob/master/PyHaier/GetCompInfo.py) calls R243 low fact and R244 high fset. Prior HPI patch changed MQTT actual to index 1 and target to index 0 and used synthetic tests. d4p uses the same upstream dependency, so its agreement is not independent proof of native semantics. The service manual YR-E27 lists B48 target BEFORE B49 actual (https://www.haiercondizionatori.it/media/1357/d-1/t-file/YR-E27_ITA.pdf#page=19 and #page=20, screenshots inspected); packed byte order thus supports the reversed interpretation, although order alone is not proof.
+
+Untruncated Recorder comparisons, first threshold-reaching times during three independently observed defrosts:
+| Event | Stage | HA fact reaches threshold | HA fset reaches threshold | fact leads by s |
+|---|---|---|---|---:|
+| D1 | 30Hz initial | 05:19:37.751 | 05:19:55.255 | 17.504 |
+| D1 | 80Hz | 05:20:41.948 | 05:21:04.607 | 22.659 |
+| D1 | 30Hz final | 05:23:48.421 | 05:24:14.166 | 25.745 |
+| D2 | 30Hz initial | 06:23:36.853 | 06:23:53.337 | 16.484 |
+| D2 | 80Hz | 06:24:40.717 | 06:25:03.387 | 22.670 |
+| D2 | 30Hz final | 06:28:23.218 | 06:28:48.984 | 25.766 |
+| D3 | 30Hz initial | 07:36:16.259 | 07:36:33.093 | 16.834 |
+| D3 | 80Hz | 07:37:19.101 | 07:37:43.139 | 24.038 |
+| D3 | 30Hz final | 07:41:01.273 | 07:41:26.702 | 25.429 |
+
+All nine transitions have the same ordering. In raw D3 captures, R243 low jumps to 30/80 while R244 high is still at 39/50, and changes to 30 while R244 high is still 67. These are in one returned R241 block; a simple cross-block asynchronous-publishing explanation is weaker. Additional independent natural FLimit transition also supports command step followed by ramp. Alternative explanations include differing native filtering/semantics and HA transport, which must be ruled out via same-frame raw logging and service display.
+
+Independent natural compressor startup 04:40 (Recorder):
+- 04:40:54.461: fact jumps directly 0→40 Hz, stays there through 04:44.
+- 04:40:56.527: compressor current first nonzero (3.6 A).
+- 04:40:57.563: fset first 5 Hz, then 10,15,20,21,22,...39,40 at 04:41:20.217.
+- 04:40:59.615: DTS active power first 200 W (previous 100 W).
+- 04:41:29.733: DTS 380 W, 04:41:44.797: 820 W.
+- R241 telemetry freshness ON throughout.
+This is strong physical evidence that the first field is a command/target and second field a ramping actual-frequency measurement rather than ordinary topic lag. Candidate mapping R243 low=B48 commanded Hz, R244 high=B49 actual Hz. Do not change production mapping yet. Audit all callers including current startup/stop detector, cycle counters, frequency deviation, native protection interpretation and Adaptive, preserve historical label semantics in data; validate against direct B48/B49 service display or physical independent measurement before any migration.
+
+### A57/A58 natural rollover observed
+
+At 08:36:32.155 R150=0300, R151=0308; HA diagnostic runtime ~14116.167 s. At 08:39:20.746 R150=0400, R151=0408; nearby runtime 14296.371 s (3.9712 h) and 1 start, FLimit ON, both frequency fields 45 Hz. No restart or new defrost. This is strong independent evidence that the two shifted 16-bit A57/A58 candidates count hours of operation, not bit8 flags. The 3→4 edge is bracketed by the two samples; native and HA counters have different time bases / sampling, and cannot be required to coincide exactly. Still need natural stop/start to resolve cumulative vs continuous scope.
+
+### Conclusions for later monitor design (not implemented)
+
+Priorities now: native R155 feedback vs commanded FLimit; simultaneous R243/R244 target/actual evidence and current/energy/freshness; 16-bit EEV candidate; native hour rollover and natural stop/start; R156/R241 status semantics. Preserve both raw fields and alternative decoded values without relabeling historical entities. Capture events beyond defrost rather than one event type. Existing capture remains complete; no rearm or new monitor deployed. Fan scaling and R241–243 header configuration fields remain unresolved. The original source packages on our HPI branch are compressed; installed native decoder not directly inspected in this round. The existing MQTT correction documentation is not proof of correct native semantic interpretation.
