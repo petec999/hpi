@@ -80,6 +80,7 @@ NUMERIC_MASKS={243:0x00ff,244:0xffff,245:0x00ff,246:0xffff,
                150:0xffff,151:0xff00}
 def bitnames(mask):
     return [b for b in range(16) if mask & (1<<b)]
+def popcount(v):return bin(v).count("1")
 def hx(v):return f"{v:04x}"
 def defrost_word(v):return bool(v&0x2000)
 def bank_stream(rows,bank):
@@ -202,12 +203,12 @@ def scan(rows,gaps,meta):
         c["background_same_direction"],c["event_edges"],-c["stable_before_s"],
         -c["stable_after_s"],c["r"],c["b"],c["edge_s"]))
     unique_pre=len(bits)
-    totals={p:sum(int(r["masks"][p],16).bit_count() for r in stats)
+    totals={p:sum(popcount(int(r["masks"][p],16)) for r in stats)
             for p in ("pre","onset","active","end","post")}
-    constant=sum(16-int(
+    constant=sum(16-popcount(
         int(r["masks"]["pre"],16)|int(r["masks"]["onset"],16)|
         int(r["masks"]["active"],16)|int(r["masks"]["end"],16)|
-        int(r["masks"]["post"],16)).bit_count() for r in stats)
+        int(r["masks"]["post"],16)) for r in stats)
     return {"meta":meta,"event":{"on_bank_mono":on,"duration_s":round(off-on,3),
         "onset_uncertainty_s":round(on-ref[idx-1][0],3),
         "pre_s":PRE,"post_s":POST,"onset_band_s":ON_BAND},
@@ -237,6 +238,25 @@ class Tests(unittest.TestCase):
         stats,cand,bits,cov=scan_bank(s,141,0,50)
         self.assertEqual(stats[0]["masks"]["pre"],"0000")
         self.assertEqual(cov["event_gap_count"],1)
+    def test_full_scan_and_serialization(self):
+        rows=[]
+        for t in range(-130,151):
+            banks={k:[0]*n for k,n in BANKS.items()}
+            if -30<=t<80:
+                banks["R141"][0]|=8
+            if 0<=t<50:
+                banks["R141"][0]|=8192
+            rows.append({"wall":EXPECTED_ON+t,"mono":float(t+1000),
+                         "stamps":{k:float(t+1000) for k in BANKS},
+                         "banks":banks})
+        result=scan(rows,[],{})
+        self.assertEqual(result["bits_scanned"],720)
+        self.assertEqual(result["pre_changed_bits"],1)
+        self.assertEqual(result["observed_no_edges_bits"],718)
+        self.assertEqual(result["phase_changed_bit_counts"]["onset"],1)
+        self.assertEqual(result["phase_changed_bit_counts"]["pre"],1)
+        self.assertEqual(len(result["registers"]),45)
+        self.assertEqual(json.loads(json.dumps(result,allow_nan=False))["bits_scanned"],720)
     def test_bank_dedup(self):
         a={"stamps":{"R141":1},"banks":{"R141":[0]}}
         b={"stamps":{"R141":2},"banks":{"R141":[1]}}
