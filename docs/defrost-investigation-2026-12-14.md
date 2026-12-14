@@ -466,3 +466,46 @@ Heating recovery examples (TWO at event end / +1min / +5min / +10min, helper): D
 ### Remaining limitations and priority
 
 Original reverse-engineering source https://www.elektroda.pl/rtvforum/topic3994059.html post #1 confirms R241 low current error and three history bytes; continuation https://www.elektroda.pl/rtvforum/topic3994059-30.html posts #31–33 confirms signed U2 and duplicated hour counters. Protected attachments still inaccessible. Continued Russian and Chinese searches did not yield exact independent native masks for R155/R156. No new exact semantics assigned for those bits in this round. Preserve the completed native capture. Further validation must compare EEV full word, actual/target frequency and native FLimit edges to independent physical/service data, and maintain mode-aware pressure and TAO analysis. Monitor not rebuilt yet per user instruction.
+
+## Follow-up 09:22 CET — fourth natural defrost, FLimit bidirectional evidence, phase timing
+
+Scope: read-only recorder.get_history (allow_truncation=false) and existing authenticated maintenance_registers snapshot. No new capture, monitor redesign, control action, register write, restart, or Adaptive change. Local time CET, 2026-12-14.
+
+### FLimit candidate R155 bit 4 now observed in both directions
+
+- 08:11:29 R155=0006, FLimit OFF. HA edge OFF→ON 08:13:38.929. 08:21:29 through 08:59:55 sampled R155=0016, FLimit ON.
+- HA FLimit ON throughout fourth defrost 09:08:39.998071–09:13:27.448658 (287.450587 s). Then ON→OFF 09:19:19.512966.
+- New native snapshot 09:22:25.086: R155=0006, R156=C60C, R141=0400, R241=0600, R243=0041, R244=411F, R245=0000, R246=5477, R150=0400/R151=0408. Turbo, water valve CH, no heater, one compressor start over Recorder period. Both frequency bytes 65 Hz.
+- Bidirectional evidence supports R155 mask 0x0010 as native frequency-limit-related state. Exact register transitions are bracketed by sparse snapshots, not captured at HA edge. Physical CN23 input vs internal request/accepted state still not distinguished. No claim that R155 stayed set through defrost because no new raw capture in that cycle.
+- Both frequency channels exceed typical Turbo+FLimit ceiling 45 Hz during D4. Existing labels fact hits 80 at 09:09:15.141; fset reaches 80 at 09:09:37.809 and stays until 09:12:58.705. FLimit remains ON. After defrost both return to 30 then 45, and both reach 65 after natural FLimit OFF (09:20:49.841/09:20:51.884). Strong evidence that normal heating restriction is overridden by native defrost logic in this observed regime; do not treat >45 Hz during defrost as an FLimit failure or repeatedly command it. Whether R155 reflects input request or applied mode during override remains an important discriminator for future capture.
+- Manufacturer manual CN23 description: https://www.haier-ac.pl/wp-content/uploads/materialy/instrukcje/pompy_ciepla/2023_haier_instrukcja_serwisowa_pompa_ciepla_super_aqua_co_cwu.pdf#page=134 (printed p132, screenshot inspected). No explicit universal guarantee about behavior during defrost. MRV-S manual separate defrost control (printed p59, screenshot inspected): https://www.haierappliances.com/content/downloads/ductless/MRV-S-Series/Haier-MRV-S-Outdoor-Service-Manual.pdf#page=61 . It specifies 470 pulse EEV and several possible temperature/time termination conditions; do not directly port firmware thresholds between models.
+
+### Fourth defrost and comparison with unrestricted cycles
+
+D4 start-to-start interval from D3: 91 min 53.945 s; previous end-to-start 87 min 8.598 s. FLimit ON approximately 55 min before D4 start; do not attribute longer interval solely to FLimit (uncontrolled weather, heat load, native frost state). Pre-event 5 min TDEF range -6.7…-6.0°C, weighted mean -6.421°C; previous three event minima -10.0, -9.3, -9.3°C. D4 pre TAO mean -0.013°C, separate outside sensor 0.99°C, frequency fact-labeled mean 37.207 Hz. Mean heating power 3.288 kW, metered input 1.008 kW. During rounded 287 s D4 window: mean extracted heat 5.277 kW (~0.421 kWh), electrical input 1.009 kW (~0.080 kWh), TDEF at end 41.7°C, fan stops, legacy EEV predominantly 214, heater reported OFF throughout. Raw full-word EEV for this event not independently captured; legacy 214 is consistent with but cannot prove candidate 470. Recovery 5 min mean heating power 2.086 kW; FLimit remains ON. Do not compare this recovery window directly against previous 10–15 minute stabilization means. D4 contradicts any single fixed TDEF onset threshold around -9°C; mode/time/performance conditions matter.
+
+### Reconstructed four-phase defrost sequence from independent natural events
+
+Use HA recorder transitions in existing frequency label fact (candidate target) and fset (candidate actual). Label convention kept for reproducibility; no production relabel. Timestamp precision is Recorder reporting, not direct control-loop timing. TDEF threshold computed as earliest continuous crossing >=30°C sustained for at least 5 seconds (crossing start, not time at which 5s satisfied), within each ON window.
+
+| Event | First 30 Hz fact | HA defrost ON | First 80 Hz fact | Final 30 Hz fact | HA defrost OFF | TDEF>=30°C crossing |
+|---|---|---|---|---|---|---|
+| D1 | 05:19:37.751 | 05:20:07.183 | 05:20:41.948 | 05:23:48.421 | 05:24:18.530 | 05:23:47.403 |
+| D2 | 06:23:36.853 | 06:24:06.622 | 06:24:40.717 | 06:28:23.218 | 06:28:53.009 | 06:28:23.207 |
+| D3 | 07:36:16.259 | 07:36:46.052 | 07:37:19.101 | 07:41:01.273 | 07:41:31.399 | 07:41:01.261 |
+| D4 | 09:08:10.245 | 09:08:39.998 | 09:09:15.141 | 09:12:57.678 | 09:13:27.448 | 09:12:56.638 |
+
+| Event | Initial 30 Hz to ON s | ON to 80 Hz s | 80 Hz interval s | Final 30 Hz to OFF s | TDEF crossing to final 30 Hz s |
+|---|---:|---:|---:|---:|---:|
+| D1 | 29.432 | 34.765 | 186.473 | 30.109 | 1.018 |
+| D2 | 29.769 | 34.095 | 222.501 | 29.791 | 0.011 |
+| D3 | 29.793 | 33.049 | 222.172 | 30.126 | 0.012 |
+| D4 | 29.753 | 35.143 | 222.537 | 29.770 | 1.040 |
+
+Candidate state sequence: pre-defrost request reduction (~30 s before defrost flag), reversal/initialization (~33–35 s after flag), main high-frequency phase (variable length), final ramp (~30 s before flag clear). The three longer cycles had high-frequency command intervals within 0.365 s of each other; D1 shorter by ~36 s. Correlation with TDEF crossing 30°C within 0–1.04 s of final command reduction is much stronger than a simple 40°C exit threshold; D1 never reaches 40°C before OFF. Other co-varying inputs remain possible. MRV-S service manual lists 30°C/5s as one exit condition, but our data show final reduction occurs at or just after threshold crossing, not after confirmed five seconds, and actual OFF is ~30 s later. Do not claim exact firmware equality. TDEF last ON 39.2/41.7/42.2/41.7°C. No cycle sustained >=15°C for 60 s while ON; >=20°C for 30 s satisfied 15–18 s before OFF, >=30°C for 5 s satisfied 25–26 s before OFF; saturation Pd did not reach 54°C. The fixed final 30 s is empirical in 4 events, not guaranteed safety/protection behavior.
+
+Fourth event reinforces reversed-frequency semantic hypothesis: fact reaches final 30 Hz 25.757 s before fset, and 80 Hz 22.668 s before fset. Pre-drop lag only 4.122 s because pre-frequency already 38 Hz rather than 63–65. 12/12 defrost phase transitions across four cycles have same ordering. A pre-warning rule based on downward transition to 30 Hz alone is nonspecific and not validated outside events. A separate tentative defrost preparation recognizer can be tested passively with additional ordinary modulation/stop events; never inhibit native protections.
+
+### Next validation targets (design backlog only)
+
+Highest value next raw capture: natural FLimit ON/OFF plus at least one full defrost while limit is active, extending pre/post context. In particular test R155 bit4 persistence during high-frequency override; capture R156/R241 correlated states and both bytes for EEV/frequency in same source frame. Check false positives of the 30 Hz pre-phase during normal heating, start/stop, or FLimit transitions. Preserve completed original 134-row raw capture; no redesign or deployment yet.
