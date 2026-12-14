@@ -48,7 +48,7 @@ class Tests(unittest.TestCase):
                 store=lambda p:state.update(plan=dict(p)))
             with patch.object(m,"OLD_MAIN",m.sha(raw)),patch.object(m,"NEW_MAIN",m.sha(candidate)),patch.object(m,"wait_co_on",wait_on):
                 if fail or bad_idle or no_restore:
-                    with patch.object(m.time,"monotonic",side_effect=[0,241]):
+                    with patch.object(m.time,"monotonic",side_effect=[0,901]):
                         with self.assertRaises(RuntimeError):
                             m.run(v2,pause,ext,apply)
                 else:
