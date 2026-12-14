@@ -101,3 +101,28 @@ HA Recorder, untruncated: OFF→ON 07:36:46.052611; ON→OFF 07:41:31.399825; du
 - R246 high byte 82→214→120, low byte 119 unchanged; consistent with earlier EEV telemetry, not a new binary defrost flag. R244 high byte tracks compressor frequency sequence (65/63→39→30→50→80→67→30); compare low byte with fan telemetry. R101–106 unchanged in observed windows.
 - No new advance defrost bit established. Pre-edge compressor reduction is a candidate pattern but is nonspecific and not sufficient to predict defrost.
 - Result API exposes only six samples before and up to seven after each edge; raw file contains intervening rows. Preserve capture before relaunching (new run archives old data). No changes to Adaptive until replicated and verified.
+
+## Protocol cross-check — hOn split / PyHaier / YR-E27 ATW service manual
+
+Sources inspected:
+- https://api-docs-beta.esphome.io/hon__packet_8h_source (HaierPacketBigData, status fields and sensor units)
+- https://esphome.io/components/binary_sensor/haier/
+- https://github.com/ktostam/PyHaier/tree/master/PyHaier (source functions GetDefrost, GetCompInfo, GetFanRpm, GetEEVLevel, GetPump, GetHeater, Get3way, GetAntifreeze, GetError, GetLastError, GetPdPs inspected directly)
+- https://www.manualslib.com/manual/1591109/Haier-Au082fycra-Hw.html?page=68 (A-series service functions)
+- https://www.manualslib.com/manual/1591109/Haier-Au082fycra-Hw.html?page=69 (A/B-series, B42 outdoor defrost)
+- https://www.manualslib.com/manual/1591109/Haier-Au082fycra-Hw.html?page=70 (B48/B49 target/actual compressor frequency, B4A/B4B fan 1/2, B4C expansion valve)
+- https://manuzoid.com/manuals/1d1Jv-Haier%20AU082FYCRA%28HW%29%20User%20manual (4WV energized during heating, deenergized during cooling/defrost).
+
+hOn uses separate 2-bit status fields for outdoor fan, defrost, compressor, indoor fan, four-way valve, electric heater. It is not the same wire format/register map as YR-E27. Use functional analogy, not copied bit positions.
+
+Exact PyHaier register mappings (zero-based bit indexes, register groups begin 141/241):
+- R141 & 0x2000 defrost (GetDefrost; already known); R141 & 0x0400 CH 3-way water valve, & 0x0200 DHW, & 0x0800 antifreeze; R141 low byte current error.
+- R144 & 0x0200 circulation pump, & 0x0100 electric heater. Distinct from R150/R151 bit 8.
+- R241 low byte last error; R241 bit 11 strongly supported as outdoor defrost counterpart by B42 service function plus sampled matching edges. Exact mask not stated by service manual; still an empirical mapping.
+- R243 low byte actual compressor frequency; R244 high byte TARGET frequency (corrects earlier generic "tracks frequency"); R244 low byte fan1 speed x5 rpm; R245 high byte fan2 speed x5 rpm.
+- R246 high byte EEV level, low byte target Pd x0.2 per upstream GetPdPs. Thus R246 change is not a novel flag.
+- R245 low-byte bit 0 tracks defrost; this byte is not decoded by GetFanRpm. Possible outdoor status/valve flag but not established. R156 bits 4/11 and R150/R151 bit 8 remain unknown; high-byte 2→3 might also be an enumeration rather than a standalone flag.
+- R150/R151 remained 0x0300/0x0308 at an additional passive read at 07:45:47.920 CET (256.520 s after HA defrost end). HA reports fan1 95 rpm, compressor 36 Hz, EEV 120, pump ON, heater OFF, water 3-way CH, defrost OFF. Thus no basis to label R150/R151 as circulation pump or electric heater status or confirmed recovery flag. Test whether they clear during stabilized heating and compare against naturally occurring standby/start/cooling (if naturally available).
+- R245 bit0 and R156 bit4 correlate with defrost edges and might relate to a valve or internal mode, but four-way valve deenergizes in defrost per service manual; active-high bits would therefore be inverted if representing 4WV coil energization. Do not assign semantics without independent evidence.
+- R241 bit11 is a promising redundant outdoor defrost indication, not a precursor.
+- Full capture completion confirmed: state complete, 134 rows, zero errors, first ON 07:36:49.615778, first OFF 07:41:49.770116, last 07:43:49.698181, 7 samples after each edge. No restart or rearm performed. Result endpoint bounded; full capture remains on HaierPi.
