@@ -257,5 +257,180 @@
     "R156 clear observed one sample after R141 clear; no sub-sample physical actuator ordering inferred",
     "Counter scope/reset semantics not established; 2-hour rollover occurs during D6, not before onset",
     "No change to live decoder or pump controls"
-  ]
+  ],
+  "dense_bit_scan": {
+    "source": "Operator-provided successful local scanner output; complete register masks and pre-bit counts visible, candidate list truncated during paste",
+    "scanner": {
+      "commit": "1837c01900cf89cb85c2a52b9bb3564413a0dc9c",
+      "sha256": "1ab16a727f1fe791eba4102ba31bcfc2457f9dad773ea02fbe9982e901750672",
+      "ci_run": 49301159694
+    },
+    "meta": {
+      "complete_line_bytes": 9599201,
+      "sha256_complete_line_prefix": "80df38a3251ea2bb91c666dd2ba43a625f7cb5465fa821b1c132304c16b430dc",
+      "session": "c9f251d96b1f41dfb840a749fd0c207d",
+      "unique_stored_rows": 6621,
+      "header_wall": 1797245441.9307313
+    },
+    "window": {
+      "on_bank_mono": 33446.127559029,
+      "duration_s": 270.951,
+      "onset_uncertainty_s": 1.028,
+      "pre_s": 120,
+      "post_s": 90,
+      "onset_band_s": 1.5,
+      "bits_scanned": 720,
+      "observed_no_edges_bits": 559,
+      "phase_changed_bit_counts": {
+        "pre": 87,
+        "onset": 75,
+        "active": 150,
+        "end": 66,
+        "post": 106
+      },
+      "sample_count_per_bank": 469,
+      "bank_gap_counts": {
+        "R101": 0,
+        "R141": 0,
+        "R201": 0,
+        "R241": 0
+      },
+      "dense_background_seconds": {
+        "R101": 4900.2,
+        "R141": 4896.1,
+        "R201": 4896.7,
+        "R241": 4896.7
+      }
+    },
+    "pre_masks": [
+      {
+        "register": 147,
+        "mask": "070f",
+        "interpretation": "Twi/Two water temperature low bytes"
+      },
+      {
+        "register": 148,
+        "mask": "007f",
+        "interpretation": "THI temperature low byte"
+      },
+      {
+        "register": 149,
+        "mask": "3f00",
+        "interpretation": "THO temperature low byte"
+      },
+      {
+        "register": 154,
+        "mask": "007e",
+        "interpretation": "DHW tank temperature /10"
+      },
+      {
+        "register": 243,
+        "mask": "003e",
+        "interpretation": "frequency A low byte"
+      },
+      {
+        "register": 244,
+        "mask": "3f0f",
+        "interpretation": "frequency B high byte, fan low byte"
+      },
+      {
+        "register": 246,
+        "mask": "0300",
+        "interpretation": "EEV low byte"
+      },
+      {
+        "register": 247,
+        "mask": "0700",
+        "interpretation": "actual Pd high byte"
+      },
+      {
+        "register": 248,
+        "mask": "001f",
+        "interpretation": "actual saturation Pd temperature low byte"
+      },
+      {
+        "register": 249,
+        "mask": "003f",
+        "interpretation": "actual Ps low byte"
+      },
+      {
+        "register": 251,
+        "mask": "3f03",
+        "interpretation": "actual saturation Ps low byte and Td/Ts packed temperature upper bits"
+      },
+      {
+        "register": 252,
+        "mask": "ff07",
+        "interpretation": "Td/Ts temperature low bytes"
+      },
+      {
+        "register": 253,
+        "mask": "0003",
+        "interpretation": "TAO temperature low bits"
+      },
+      {
+        "register": 254,
+        "mask": "1f00",
+        "interpretation": "TDEF temperature low byte"
+      },
+      {
+        "register": 256,
+        "mask": "0107",
+        "interpretation": "compressor current high byte and voltage low byte"
+      }
+    ],
+    "tank_crosscheck": {
+      "register": 154,
+      "edge_relative_s": -109.196,
+      "raw_before": "01be",
+      "raw_after": "01c0",
+      "decoded_c": [
+        44.6,
+        44.8
+      ],
+      "decoder": "https://github.com/ktostam/PyHaier/blob/master/PyHaier/GetDHWCurTemp.py",
+      "ha_entity": "sensor.haierpi_dhw_actual_temperature",
+      "ha_transition_utc": "2026-12-14T12:51:09.918317Z",
+      "ha_next_transition_utc": "2026-12-14T12:51:14.036826Z",
+      "background_example_same_direction_counts": {
+        "bit4": 1,
+        "bit5": 1,
+        "bit6": 1
+      },
+      "interpretation": "ordinary numeric binary carry, not independent status flag"
+    },
+    "status_pre_masks_zero": [
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      150,
+      151,
+      152,
+      153,
+      155,
+      156,
+      201,
+      241,
+      242,
+      245,
+      250,
+      255,
+      257,
+      258,
+      259,
+      260,
+      261,
+      262
+    ],
+    "conclusion": "All 87 observed pre-phase changed bits fall within known or strongly supported numerical telemetry fields. No separate observed pre-defrost status flag in these four banks in the dense D6 120s window. R243 low byte command-like 38→30 remains leading discriminator. No exclusion of pulses shorter than sampling interval, earlier latched state, other banks, or other cycle conditions. The pre phase excludes the +/-1.5s onset band. Not a proof that firmware has no internal preparatory flag."
+  }
 }
