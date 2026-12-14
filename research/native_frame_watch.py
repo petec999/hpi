@@ -21,8 +21,8 @@ CONTEXT = frozenset(("flimit_gpio", "heat_demand", "cool_demand", "preset",
                      "outside_c", "inside_c", "meter_w", "meter_age_s",
                      "target_c", "owner", "heater_connected"))
 PRE_S, POST_S = 300, 1200
-MIN_PERIOD_S, MAX_AGE_S, MAX_SKEW_S = 0.5, 5.0, 3.0
-QUEUE_MAX, RING_MAX = 64, 602
+MIN_PERIOD_S, MAX_AGE_S, MAX_SKEW_S = 1.0, 5.0, 3.0
+QUEUE_MAX, RING_MAX = 64, 302
 HEARTBEAT_S, FLUSH_S, BATCH_MAX = 30, 60, 256
 SESSION_BYTES, TOTAL_BYTES, MAX_FILES = 16*1024*1024, 64*1024*1024, 8
 
@@ -100,6 +100,8 @@ def triggers(old, new):
         prior, current = a["freq_a_r243_low"], b["freq_a_r243_low"]
         if current == 30 and prior >= 34:
             out.append("predefrost_35" if prior >= 35 else "predefrost_34_exploratory")
+        elif current == 30 and 30 < prior < 34:
+            out.append("ordinary_30hz_control")
     for k in ("flimit_gpio", "heat_demand", "cool_demand", "preset"):
         x, y = old["context"].get(k), new["context"].get(k)
         if x is not None and y is not None and x != y:
@@ -177,7 +179,8 @@ class Core:
 
         if reasons:
             self.events += 1
-            self.active_until = now+self.post_s
+            duration = min(90, self.post_s) if reasons == ["ordinary_30hz_control"] else self.post_s
+            self.active_until = max(self.active_until or now, now+duration)
             # Earlier low-rate heartbeats may already be on disk. A separate
             # sequence-indexed backfill record avoids losing the RAM prehistory.
             # Backfill contains ONLY previously unwritten rows.
@@ -204,7 +207,7 @@ class Core:
 
 class Journal:
     """Append-only session, hard quotas, no deletion of previous captures."""
-    def __init__(self, directory, session):
+    def __init__(self, directory, session, trial_id=None):
         self.path = Path(directory)
         self.path.mkdir(mode=0o700, parents=False, exist_ok=True)
         s = self.path.lstat()
@@ -231,6 +234,16 @@ class Journal:
             if len(files) >= MAX_FILES or sum(sizes) >= TOTAL_BYTES:
                 raise OSError("research retention quota reached")
             self.budget = min(SESSION_BYTES, TOTAL_BYTES-sum(sizes))
+            if trial_id is not None:
+                if not isinstance(trial_id, str) or not 1 <= len(trial_id) <= 64 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in trial_id):
+                    raise OSError("invalid trial id")
+                claim = os.open(self.path/("trial-"+trial_id+".used"),
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(claim, (session+"\n").encode("ascii"))
+                    os.fsync(claim)
+                finally:
+                    os.close(claim)
             self.file = self.path/("capture-"+session+".jsonl")
             self.fd = os.open(self.file, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
                               os.O_NOFOLLOW, 0o600)
@@ -241,6 +254,7 @@ class Journal:
     def add(self, row):
         line = (json.dumps(row, separators=(",", ":"), allow_nan=False)+"\n").encode()
         if len(line) > 8192 or self.written+self.pending_bytes+len(line) > self.budget:
+            self.flush(force=True)
             raise OSError("research capture quota reached")
         self.pending.append(line)
         self.pending_bytes += len(line)
@@ -280,8 +294,13 @@ class Journal:
 
 class FrameWatch:
     """Explicitly started, single-producer, fail-closed diagnostic worker."""
-    def __init__(self, directory):
+    def __init__(self, directory, *, trial_id=None, max_duration_s=21600):
+        if not finite(max_duration_s) or not 1 <= max_duration_s <= 21600:
+            raise ValueError("invalid trial duration")
         self.directory = directory
+        self.trial_id = trial_id
+        self.max_duration_s = max_duration_s
+        self.stop_reason = None
         self.session = uuid.uuid4().hex
         self.q = queue.Queue(maxsize=QUEUE_MAX)
         self.stop = threading.Event()
@@ -292,6 +311,7 @@ class FrameWatch:
         self.seq = self.dropped = self.throttled = 0
         self.last_offer = None
         self.queue_high_water = 0
+        self.adapter_errors = self.adapter_skipped = 0
         self.stats = {}
 
     def start(self):
@@ -353,12 +373,15 @@ class FrameWatch:
     def _run(self):
         j = None
         worker_cpu_start = time.thread_time()
+        started = last_good = budget_at = time.monotonic()
+        budget_cpu = worker_cpu_start
         try:
-            j = Journal(self.directory, self.session)
+            j = Journal(self.directory, self.session, self.trial_id)
             core = Core(j.add)
             j.add({"kind": "header", "schema": 1, "session": self.session,
                    "wall": time.time(), "banks": BANKS, "diagnostic_only": True,
-                   "write_authorized": False, "pre_s": PRE_S, "post_s": POST_S})
+                   "write_authorized": False, "pre_s": PRE_S, "post_s": POST_S,
+                   "max_duration_s": self.max_duration_s, "trial_id": self.trial_id})
             self.state = "running"
             self.ready.set()
             while not self.stop.is_set() or not self.q.empty():
@@ -367,8 +390,27 @@ class FrameWatch:
                 except queue.Empty:
                     row = None
                 if row is not None:
+                    accepted_before = core.accepted
                     core.feed(row)
+                    if core.accepted > accepted_before:
+                        last_good = time.monotonic()
                 j.flush()
+                now = time.monotonic()
+                reason = None
+                if now-started >= self.max_duration_s:
+                    reason = "trial_duration"
+                elif now-last_good > 90:
+                    reason = "source_stale"
+                elif self.dropped >= 16 or self.adapter_errors >= 16:
+                    reason = "producer_overload"
+                if now-budget_at >= 60:
+                    cpu = time.thread_time()
+                    if (cpu-budget_cpu)/(now-budget_at) > 0.03:
+                        reason = "worker_cpu_budget"
+                    budget_at, budget_cpu = now, cpu
+                if reason is not None and not self.stop.is_set():
+                    self.stop_reason = reason
+                    self.stop.set()
                 self.stats = {"accepted": core.accepted, "invalid": core.invalid,
                               "duplicates": core.duplicates, "events": core.events,
                               "gaps": core.gaps, "ring_rows": len(core.ring),
@@ -379,10 +421,15 @@ class FrameWatch:
                               "worker_cpu_s": round(time.thread_time()-worker_cpu_start, 6)}
             j.add({"kind": "end", "wall": time.time(),
                    "window_incomplete": core.active_until is not None,
+                   "stop_reason": self.stop_reason or "requested",
                    "stats": self.summary()})
             j.close()
             j = None
             self.state = "complete"
+        except FileExistsError as exc:
+            self.error = type(exc).__name__
+            self.stop_reason = "trial_already_claimed_or_file_exists"
+            self.state = "not_started"
         except Exception as exc:
             self.error = type(exc).__name__ + ": " + str(exc)[:160]
             self.state = "failed"
@@ -400,6 +447,8 @@ class FrameWatch:
         age = time.monotonic()-last if last is not None else None
         return dict(self.stats, state=self.state, error=self.error,
                     session=self.session, dropped=self.dropped,
+                    stop_reason=self.stop_reason, adapter_errors=self.adapter_errors,
+                    adapter_skipped=self.adapter_skipped,
                     throttled=self.throttled, queue_rows=self.q.qsize(),
                     queue_high_water=self.queue_high_water, last_frame_age_s=age,
                     source_fresh=self.state == "running" and age is not None
