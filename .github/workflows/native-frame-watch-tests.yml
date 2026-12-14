@@ -4,8 +4,8 @@ on:
     branches:
       - research/native-frame-watch
     paths:
-      - 'research/native_frame_watch.py'
-      - 'research/test_native_frame_watch.py'
+      - 'research/**'
+      - 'maintenance/adaptive-updates/**'
       - '.github/workflows/native-frame-watch-tests.yml'
 permissions:
   contents: read
@@ -17,3 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 -m py_compile research/native_frame_watch.py
       - run: python3 research/test_native_frame_watch.py
+      - name: Verify pinned runtime integration
+        run: |
+          curl -fsSL --retry 2 https://raw.githubusercontent.com/petec999/hpi/349238ef41e4b298e32d635666a2f4fc2fb5e907/maintenance/adaptive-updates/_hpi_adaptive_runtime.py -o /tmp/nfw-base.py
+          echo '54a5482827c09882fa1cc459df5b4c023247a774735ea86f4aa240ce27f0a07d  /tmp/nfw-base.py' | sha256sum -c
+          python3 research/build_native_frame_trial.py /tmp/nfw-base.py maintenance/adaptive-updates/_hpi_adaptive_runtime.py --check
+          python3 research/test_native_frame_integration.py
