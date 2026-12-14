@@ -21,7 +21,9 @@ DIGEST = "1414cbb71123d8fcbcace23a446429cec3e1a3a00014399ef72dbee51c34a56e"
 OLD_MAIN = "a7af93fb618485d5c83d42b05a345bb00813f71263b7a4d3d07f83a1d9d64696"
 NEW_MAIN = "6e71512f82646f64762bb74d055a7751327ee315f5808f5be3ae049dc09e5a67"
 V2_PATH = Path("/usr/local/sbin/haierpi-maintenance-v2")
-V2_PIN = "da9bb576a229c9ca0b43c71e66af56dc89b777d113ad8afa3e063cae780e6184"
+# Exact gateway bytes from the reviewed Unified Audit report-only patch
+# bc9234adabd8962e3af9574315207c3fa02f3b22 applied to cef63f4d2d4f635c54ea7e608586e95773fbca1b.
+V2_PIN = "d94c50d936de2e091f312e88a5faf99a8afa33e18609dec9ef07ecc8035d98c2"
 REF = "84ef351ee1c4e87380e7adab410fe321137804a0"
 PINS = {
     "install-unified-shadow-v02-pause.py":
