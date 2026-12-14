@@ -1,0 +1,19 @@
+name: Native frame watch offline tests
+on:
+  push:
+    branches:
+      - research/native-frame-watch
+    paths:
+      - 'research/native_frame_watch.py'
+      - 'research/test_native_frame_watch.py'
+      - '.github/workflows/native-frame-watch-tests.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m py_compile research/native_frame_watch.py
+      - run: python3 research/test_native_frame_watch.py
