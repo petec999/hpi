@@ -378,3 +378,35 @@ At 08:36:32.155 R150=0300, R151=0308; HA diagnostic runtime ~14116.167 s. At 08:
 ### Conclusions for later monitor design (not implemented)
 
 Priorities now: native R155 feedback vs commanded FLimit; simultaneous R243/R244 target/actual evidence and current/energy/freshness; 16-bit EEV candidate; native hour rollover and natural stop/start; R156/R241 status semantics. Preserve both raw fields and alternative decoded values without relabeling historical entities. Capture events beyond defrost rather than one event type. Existing capture remains complete; no rearm or new monitor deployed. Fan scaling and R241–243 header configuration fields remain unresolved. The original source packages on our HPI branch are compressed; installed native decoder not directly inspected in this round. The existing MQTT correction documentation is not proof of correct native semantic interpretation.
+
+## Follow-up 08:56 CET — existing FLimit mechanism and reuse of native evidence
+
+User confirms FLimit is already used in production Adaptive. The research target is not a new FLimit actuator, but independent pump-native evidence of an input/limit state. Do not duplicate or change the existing control mechanism.
+
+08:56:16.374 CET single read-only snapshot (existing maintenance registers endpoint):
+- R155=0x0016, R156=0xC60C, R141=0x0400, R241=0x0600; defrost OFF.
+- HA FLimit relay ON, binary_sensor.haierpi_flimiton ON, Turbo; R243 low and R244 high both 45 Hz; CH active, heat demand ON, cooling demand OFF.
+- R150=0x0400 and R151=0x0408; nearby diagnostic runtime 15317.636 s (~4.255 h), one start. Compatible with previous rollover, not a second independent counter reset test.
+- R245=0, R246=0x5377 (EEV candidate 83). A51/A52, B59 and fault-history candidate fields unchanged.
+- Current snapshot further supports the R155 bit4 correlation during restricted heating; still no native ON→OFF edge. Do not label it confirmed hardware readback yet.
+
+### Important architectural discovery: an existing Adaptive RegisterWatch already exists
+
+Read project source on feature/adaptive-learning:
+- https://github.com/petec999/hpi/blob/feature/adaptive-learning/adaptive/live_runtime.py
+- https://github.com/petec999/hpi/blob/feature/adaptive-learning/adaptive/regulator.py (RegisterWatch, HeaterCounter)
+- https://github.com/petec999/hpi/blob/feature/adaptive-learning/docs/ADAPTIVE_HANDOVER.md
+
+Runtime uses GPIO freqlimitpin and verifies GPIO readback after changing FLimit. That verifies local command/readback, not native pump acceptance. RegisterWatch consumes existing cached frame sets (R101/141/201/241, lengths 6/16/1/22) with source timestamps, rather than issuing a new Modbus request. In inspected source its LIMIT=256 events, MAX_BYTES=512 KiB, SAVE_INTERVAL=1800 s; baseline after interruption, recorded edges of known heater/DHW/3-way flags, DHW candidate samples, and atomic persistence. R141 group indices 9,10,14,15 correspond to R150/151/155/156. The candidate masks include 0x0100,0x0100,0x001F,0xFFFF respectively. However candidate-only capture is gated by dhw_enabled, and known event flags do not include FLimit or defrost (defrost is context only); hence not a general-purpose continuous CO/defrost validation recorder. The branch source is not proof of exactly installed implementation/version.
+
+Existing authorized shell_command.haierpi_maintenance_adaptive_report returned a bounded 22.8 kB summary. It exposes frame and frame-gate diagnostics and heater-counter section, but no raw register_watch events in that result. No attempt to circumvent the bounded endpoint or expand SSH permissions. The old cached-frame observer is a promising source architecture for a future low-impact validation monitor, with a different retention/trigger policy. Reuse rather than duplicate data acquisition if later approved. No monitor redesign or deployment in this step.
+
+### Independent decoder sources and documentation audit
+
+- https://github.com/DieBambusleitung/haier_rs485/blob/main/README.md and coordinator.py: author reports AU082FYCRA(HW), identical decimal 101/141/201 register blocks; uses PyHaier rather than independent byte decoding. Reports water-temperature decoder discrepancy. Cannot count this or d4p as independent confirmation of PyHaier field semantics. This is additional evidence that shared library bugs can propagate to several integrations.
+- https://github.com/d4p/ha_haier/blob/main/custom_components/haier_heatpump/modbus_client.py: confirms native 141–156 block, uses same library family. No new validated masks.
+- Official Italian YR-E27 manual printed pp18–19 (PDF zero-based pages18,19 visually rechecked): https://www.haiercondizionatori.it/media/1357/d-1/t-file/YR-E27_ITA.pdf . B40 operation mode, B41 outdoor silent mode, B42 defrost, B43 CURRENT outdoor fault, B44 unit type, B45 supply voltage type, B46 supply frequency type, B47 capacity HP, B48 target compressor Hz, B49 current compressor Hz. B4A/B4B fan speed, B4C expansion opening. This supports byte-order reconstruction and frequency hypothesis but does not publish actual register bit positions or scaling. Russian table independently accessible at https://lantavent.ru/sites/default/files/2022-07/haier_yr-e27_manual.pdf#page=19 (translation of same documentation, not independent hardware evidence). No confirmed mapping for R242=0x2900 or R243 high=0. Do not assign specific model/voltage/HP codes based solely on a single constant.
+- Additional Russian/Chinese searches for native R155/R156 masks did not provide a verifiable independent decoder. Bartsz repository remains inaccessible (404). No new exact bit assignment claimed.
+- Priority remains independent confirmation of target/actual frequency and EEV width, then native FLimit acceptance on natural transitions. Keep A50, R156 and header fields explicitly provisional.
+
+No control operation, HA change, Adaptive change, new watcher, service restart or register write performed. Only documentation updated.
