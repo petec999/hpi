@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "description": "Native Frame Watch: one-shot bounded 1 Hz / 6 h diagnostic trial. Existing frame cache only; no controller/GPIO/RS485 writes, no decoder changes.",
+  "main_sha256": "a7af93fb618485d5c83d42b05a345bb00813f71263b7a4d3d07f83a1d9d64696",
+  "modules": [
+    {
+      "name": "_hpi_adaptive_runtime",
+      "old_sha256": "54a5482827c09882fa1cc459df5b4c023247a774735ea86f4aa240ce27f0a07d",
+      "new_sha256": "d4f69aa7da4c8cc1cee079edc79627f236f288db38f911a9b13d4199dd2b5251"
+    }
+  ]
+}
