@@ -25,3 +25,4 @@ jobs:
           python3 research/test_native_frame_integration.py
       - run: python3 research/test_native_frame_co_pause.py
       - run: python3 research/test_native_frame_manual_pause.py
+      - run: python3 research/defrost_delta_pilot.py --self-test
