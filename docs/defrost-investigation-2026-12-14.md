@@ -78,3 +78,26 @@ For a future installation verify source/hash first. Avoid starting another captu
 - Compare HA and raw timings, TDEF, pressures, fan, EEV, thermal and electrical power, TAO bias. Mark unavailable/reboot segments as missing evidence.
 - If fresh samples stop, investigate panel availability and host resource/reboot logs locally. Do not treat stale running status as healthy or repeatedly restart the monitor.
 - Consider a separately approved persistent service with bounded writes/backoff if required. Do not change production Adaptive or defrost settings without separate review.
+
+## 07:43 CET — first successful native capture
+
+HA Recorder, untruncated: OFF→ON 07:36:46.052611; ON→OFF 07:41:31.399825; duration 285.347214 s. Previous HA onset 06:24:06.622679; onset-to-onset 72 min 39.430 s. Watch first ON 07:36:49.615778 (3.563 s after HA); first OFF 07:41:49.770116 (18.370 s after HA); both edges gap=false. Sampling interval 20 s; do not infer sub-sample ordering. Latest checked 07:43:29.691, 133 JSONL rows, 0 errors, 2 captured edges, status still running; completion not yet confirmed. No new control actions.
+
+| Register | Six pre-edge samples | First ON sample | Later ON | Last sampled OFF |
+|---|---|---|---|---|
+| R141 | 0x0400 | 0x2400 | 0x2400 | 0x0400 |
+| R241 | 0x0600 | 0x0E00 | 0x0E00 | 0x0600 |
+| R245 | 0x0000 | 0x0001 | 0x0001 | 0x0000 |
+| R150 | 0x0200 | 0x0200 | 0x0300 | 0x0300 |
+| R151 | 0x0208 | 0x0208 | 0x0308 | 0x0308 |
+| R156 | 0xC60C | 0xC61C | 0xC61C/0xCE1C | 0xC60C |
+| R146 | 0xD411 | 0xD411 | 0xD411/0xD401 | 0xD411 |
+| R246 | 0x5277 | 0xD677 | 0xD677 | 0x7877 |
+
+- R241 bit 11 (0x0800) and R245 bit 0 (0x0001) track known R141 bit 13 across the captured edge windows. Not proven independent or predictive.
+- R150/R151 bit 8 (0x0100): first observed ON at 07:37:09.387; still ON at 07:43:29.691 (118.291 s after HA end). Candidate recovery/other equipment status, not a confirmed semantic mapping. Need a later passive snapshot and additional cycles, compare with known status mapping.
+- R156 bit 4 (0x0010) follows both sampled edges; bit 11 (0x0800) first observed set 07:38:29.451, remained set at 07:40:29.580, cleared by 07:40:49.589 before defrost end. Candidate mid-cycle state; semantics unknown.
+- R146 bit 4 was set before and early in defrost, clear in late window from 07:39:49.485, set again in first OFF sample; exact falling edge is not established by returned windows.
+- R246 high byte 82→214→120, low byte 119 unchanged; consistent with earlier EEV telemetry, not a new binary defrost flag. R244 high byte tracks compressor frequency sequence (65/63→39→30→50→80→67→30); compare low byte with fan telemetry. R101–106 unchanged in observed windows.
+- No new advance defrost bit established. Pre-edge compressor reduction is a candidate pattern but is nonspecific and not sufficient to predict defrost.
+- Result API exposes only six samples before and up to seven after each edge; raw file contains intervening rows. Preserve capture before relaunching (new run archives old data). No changes to Adaptive until replicated and verified.
