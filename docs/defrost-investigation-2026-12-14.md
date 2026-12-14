@@ -287,3 +287,29 @@ Fan scaling is another audit candidate, not a confirmed bug: legacy GetFanRpm us
 Other new source checks: public ArturHome ESP32 AU052FYCRB project https://forum.arturhome.pl/t/pompa-ciepla-haier-au052fycrb-hw-i-esp32/17015 (Nov 2026, 9600 8E1 native bus) found, but linked ZIP could not be retrieved. Bartsz dev repo and protected Elektroda attachments remain inaccessible. Chinese/Russian searches did not yield an independent exact YR-E27 register table. Chinese-authored ducted AC protocol analysis https://github.com/zangxc/HairACController/blob/main/protocol_analysis.md is another proprietary frame family (0x9C40, 8N2); not applicable as direct mapping. The old/new ATW external Modbus maps also differ.
 
 Current status: research only. Preserve existing capture and document hypotheses before deciding the next monitor design, per user instruction. No script, HA configuration, Adaptive, or controller changed.
+
+## Further cross-check 08:22 CET — two fault archives, A-group header, R155
+
+Sources: official YR-E27 Italian manual (https://www.haiercondizionatori.it/media/1357/d-1/t-file/YR-E27_ITA.pdf, visually inspected PDF pages 15–21, zero-based); Russian YR-E27 manual (https://lantavent.ru/sites/default/files/2022-07/haier_yr-e27_manual.pdf, pages 16–21 inspected); manufacturer AU082FYCRA service manual 2019, https://www.manualslib.com/manual/1591109/Haier-Au082fycra-Hw.html?page=68 and https://manualzz.com/doc/56274886/haier-au082fycra-hw---au112fycra-hw--service-manual ; original PyHaier (https://github.com/ktostam/PyHaier/blob/master/PyHaier/GetArchError.py and GetLastError.py).
+
+### B-group archived faults, separate from active codes
+08:21:29.480 CET and 08:22:17.852 passive snapshots: R259=0806, R260=756E, R261=6FFF, R262=0F00. The same values were constant in all 26 exposed capture rows. YR-E27 explicitly orders B5F program version, B60 EEPROM version, B61–B63 three outdoor historical faults. The upstream GetArchError function independently reads R260 high/low and R261 high.
+- B5F candidate raw 8, B60 raw 6; version display formatting to verify.
+- B61 candidate decimal 117, software inverter overcurrent protection.
+- B62 candidate decimal 110, hardware IPM overcurrent.
+- B63 candidate decimal 111, compressor loss of synchronism / out of control.
+- All three are valid codes in this model family's service manual. Date, ordering by age and whether stored by this particular machine rather than firmware defaults are not established. Do not treat them as present faults or diagnose failing hardware on this basis.
+- HA active_error=0, last_error=0, archerror=0. Need inspect installed local decoder and entity mapping before claiming defect; A-group history candidate R152 low / R153 high / R153 low = 0/0/0, so a single displayed archive value could legitimately refer to different block or lose other slots.
+- B43 is explicitly CURRENT outdoor error, not a historical "last error"; upstream GetLastError reads R241 low byte, which is currently 0. Review labeling separately, not rename live HA entity yet.
+- R261 low FF and R262 not assigned. Never clear or write fault history during this investigation.
+
+### A-group header and A50 position
+Italian manual calls A49 "Capacità" (English 2019 manual says power), followed by A4A heater, A4B pump, A4C microswitch, A4D flow switch, A4E two-way valve sequence, A4F low-voltage switch, A50 target indoor valve SH/SC. A46–48 count connected/on/requesting indoor controllers.
+- R142=0000 and R143=0050 across 26 exposed rows and latest snapshot. Structurally, R142 high/low + R143 high are candidates for A46/47/48 (all 0); R143 low=80 candidate A49 capacity (8.0 kW if x0.1, compatible with assumed 8 kW AU082; not verified scale or model identity). This is a more plausible interpretation than treating all four bytes as unassigned flags.
+- R144 high=1A when heater off, 1B when on. Known mask 0x0100 (A4A) and 0x0200 (A4B). Adjacent masks for A4C–A4F are possible, not established by order alone. In particular R144 bit11 and bit12 remain set in observed windows; do NOT label them physical flow switch or valve status without direct comparison to service display/natural flow transitions.
+- R144 low 0x3E = 62 is the remaining single byte immediately preceding the structurally plausible A51/A52 pair. Strong address candidate A50 but no scale/offset proof; 6.2 K is only one possible interpretation, not a verified target. Manufacturer calls this the indoor valve target, so relevance to monobloc outdoor EEV remains uncertain. Do not compare directly with suction SH as if same variable.
+- R155 changed independently of defrost: 0006 at 08:01:35 and 08:11:29, 0016 at 08:21:29 and 08:22:17. XOR 0x0010 (bit4). All latest snapshots defrost OFF; no compressor stop/start in HA diagnostics (one start since reset). Heater OFF, CH position, pump ON, heat demand ON at 08:22. R155 bit4 not an exclusive defrost bit. Unknown whether a packed status, numeric value, or other field. Add to follow-up discrimination list.
+- A57/A58 candidates still both 3 at 08:22; HA cumulative observed compressor runtime 13275 s (~3.69 h), one start. Compatible with hours but no fresh rollover yet. Avoid claiming verified cumulative/continuous distinction.
+
+### Future validation priorities (design only; no monitor changes yet)
+Preserve raw bytes; independently label candidates and verified fields. Record naturally occurring events beyond defrost (including compressor stop/start, DHW transitions and ordinary demand changes), hourly counter rollover, R155 changes, current-vs-history error groups, source block freshness. Compare service display values to same-time capture rather than invent scales. No active stimulation, no direct bus access or changes in this research step. The prior 134-row capture remains complete.
