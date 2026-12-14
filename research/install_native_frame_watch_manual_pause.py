@@ -16,10 +16,11 @@ import types
 import urllib.request
 
 sys.dont_write_bytecode = True
-PLAN_ID = "4a179e9ab541d663660bd7c4fd9f8f26"
-DIGEST = "c2b0d8e764d0d89d0b0a674f92078545d828abdee9abc6e7ab7a5ef8cbc5476d"
+PLAN_ID = "f288587b2c301ed41057b67127631683"
+DIGEST = "f7273d6bb4409f13f95d5f498b0ce0eb0f307675692dc4b60fa6a7eb8b00ac02"
 OLD_MAIN = "a7af93fb618485d5c83d42b05a345bb00813f71263b7a4d3d07f83a1d9d64696"
 NEW_MAIN = "6e71512f82646f64762bb74d055a7751327ee315f5808f5be3ae049dc09e5a67"
+CO_OFF_TIMEOUT_S = 900
 V2_PATH = Path("/usr/local/sbin/haierpi-maintenance-v2")
 # Exact gateway bytes from the reviewed Unified Audit report-only patch
 # bc9234adabd8962e3af9574315207c3fa02f3b22 applied to cef63f4d2d4f635c54ea7e608586e95773fbca1b.
@@ -122,15 +123,20 @@ def run(v2, pause, external, apply):
                 base.require_idle = idle
                 print("READY_FOR_HA_CO_OFF: teraz wylacz PCH_Control w HA. Nie odcinaj zasilania.",
                       flush=True)
-                deadline = time.monotonic() + 240
+                deadline = time.monotonic() + CO_OFF_TIMEOUT_S
+                checks = 0
                 while True:
                     need(base.read_main()[0] == raw, "application changed while waiting")
                     try:
                         idle()
                         break
-                    except base.Blocked:
+                    except base.Blocked as exc:
+                        checks += 1
                         need(time.monotonic() < deadline,
                              "CO-OFF evidence timeout; no service restart")
+                        if checks == 1 or checks % 10 == 0:
+                            print("WAIT_CO_OFF:", str(exc)[:180],
+                                  "- CO stays OFF until CO_RESTORE_REQUIRED.", flush=True)
                         time.sleep(3)
                 print("Verified CO OFF and three fresh zero-frequency samples.", flush=True)
                 base.install(raw, candidate, st)
