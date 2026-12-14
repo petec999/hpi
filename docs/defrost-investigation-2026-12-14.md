@@ -509,3 +509,44 @@ Fourth event reinforces reversed-frequency semantic hypothesis: fact reaches fin
 ### Next validation targets (design backlog only)
 
 Highest value next raw capture: natural FLimit ON/OFF plus at least one full defrost while limit is active, extending pre/post context. In particular test R155 bit4 persistence during high-frequency override; capture R156/R241 correlated states and both bytes for EEV/frequency in same source frame. Check false positives of the 30 Hz pre-phase during normal heating, start/stop, or FLimit transitions. Preserve completed original 134-row raw capture; no redesign or deployment yet.
+
+## Follow-up 09:31 CET — retrospective pre-defrost recognition and proposed validation monitor
+
+User asked what to do next. This round is research/design only; do not modify production decoding, controller, Adaptive or monitor yet.
+
+### Retrospective test against ordinary operation, not only positive defrost windows
+
+Source: HA recorder.get_history with allow_truncation=false, queried in contiguous 2–3 h chunks. Fields: sensor.haierpi_compressor_fact (current legacy label, candidate native command), binary_sensor.haierpi_defrost, binary_sensor.haierpi_flimiton, binary_sensor.haierpi_r241_telemetry_fresh. Historical research intentionally extends before the old one-shot watch cutoff; the original watch itself was not changed. Dates/time CET:
+- 14 Dec 04:36:08–09:31:20 (4 starts).
+- 13 Dec 08:00:00–18:49:09 (3 observed OFF→ON starts).
+- 12 Dec 00:00–13 Dec 00:00 (additional retrospective test, 8 observed starts with R241 fresh preceding onset).
+
+Candidate edge: adjacent valid frequency segments, previous >30 Hz, new exactly 30 Hz, defrost OFF and fresh R241. Success if a known OFF→ON onset within 45 s, with continuous fresh telemetry and known defrost state up to onset; require fresh telemetry throughout following 45 s for counted predictions. Negative if continuous OFF through following 45 s. Censor missing/unavailable intervals and insufficient follow-up; no inference across data gaps. Adjacent equal-state segments across query boundaries merged. Report starts rather than assuming every ON interval ended naturally (one 12 Dec ON interval was only 83.5 s, and interruption is possible).
+
+| Period | Observed starts | Any downward edge to 30: TP / FP | Frozen rule prior >=35 Hz: TP / FP |
+|---|---:|---|---|
+| Dec 14 selected window | 4 | 4 / 0 | 4 / 0 |
+| Dec 13 selected window | 3 | 2 / 9 | 2 / 0 |
+| Dec 12 full day, retrospective holdout | 8 | 6 / 11 | 5 / 0 |
+| Total | 15 | 12 / 20 | 11 / 0 |
+
+Frozen >=35→30 rule (chosen on Dec13/14, then checked Dec12) event coverage 11/15 (73.3%); 0 false positives among 11 predictions in these selected data, not a population-wide guarantee. All 20 counted ordinary false positives for unfiltered rule came from 32→30 Hz. Lowering prior threshold to >=34 retrospectively recovers the 12 Dec 02:58:20 event (34→30 lead 30.454s), giving 12/15 starts and 0 observed false positives on the pooled sample; this is exploratory threshold tuning and needs a fresh independent test. Successful raw legacy-frequency drops have lead 29.073–30.454 s (12 true positives). They remain at 30 for about 59–61 s, spanning both preparation and early ON; do not use that future hold interval as a real-time input. Simple step to 30 cannot provide advance detection when the compressor is already there. Do not equate reported frequency labels with validated physical measurement until B48/B49 audit complete.
+
+### Three low-frequency missed cases (after exploratory >=34 rule)
+
+Untruncated short-window checks of 12 Dec 00:49:11.406 and 23:05:24.018, and 13 Dec 13:01:32.939:
+- First and third chronological 12 Dec cases: both frequency fields already 30 Hz over full five-minute pre-window; fan 95 in existing units; legacy EEV stable near 85–88 before ON; Pd ~19 barg or ~18.8, Ps ~5.4–5.6. TDEF at -30 s -4.4 and -5.3°C respectively. EEV changes to legacy 214 only 0.217 and 0.229 s before reported defrost ON. Fan starts dropping ~0.8 s after. This is same-cycle onset evidence, not actionable advance warning. Pressure also changes at onset (no sustained early reversal cue established).
+- 13 Dec 13:01:32.939: legacy fact had reached 30 at 12:59:03.308, 149.631 s before onset during ordinary stepwise modulation from 40→38→36→34→32→30. Fan ~95, Pd ~19.2, Ps ~5.4, EEV 88 and TDEF near -5.7°C preceding onset. Legacy EEV 214 appears 0.099 s after flag; no meaningful early cue in these decoded channels. R241/raw unknown fields not captured in these missed cycles.
+- Thus new predictor should expose a possible pre-defrost event on >=35→30 (test >=34 separately), then confirm only via known native flags; missing prediction is not absence of defrost. Do not use prior threshold as controller guard or skip/force native defrost.
+
+### Proposed next investigation monitor — specification only
+
+Goal: validate competing native byte interpretations and reconstruct phase sequence, not create another controller. Reuse existing cached-frame observer (Adaptive RegisterWatch architecture already inspected) or an explicitly approved independent read-only path using its existing exported frames. Verify installed version and resource budget before implementation; do not assume branch equals installed source.
+
+1. Capture R101–106, R141–156, R201, R241–262 with immutable raw 16-bit words, source timestamps/sequence per bank, capture wall and monotonic clock, boot/session ID, freshness and gaps. Capture only a newly observed frame, not duplicated HTTP snapshots. No new RS485 polls, no added master, no writes. Preserve original 134-row capture.
+2. Keep bounded RAM ring at native update rate (target about one fresh set/sec when naturally available, otherwise actual observed cadence); avoid busy polling. Candidate 5 min pre + 15–20 min post event, burst only on events; quiet-period low-rate heartbeat ~20–30 s and hourly rollups. If actual source slower, report that rather than simulate high-resolution data. 45 words =90 raw bytes/frame; with timestamps/context JSONL budget must be measured, not inferred from 90 bytes alone. Fixed memory/file limits, rotate, batch writes (e.g. at event completion or >=60–300 s), stop/backoff on repeated errors, no per-sample fsync. Persistent files outside /tmp, explicit boot handling, process lock and health checks using fresh source timestamps. Fail closed to observation, never touch pump/Adaptive.
+3. Event triggers: confirmed defrost ON/OFF, candidate frequency step to 30, native R155 XOR 0x0010 vs GPIO command edge, natural compressor start/stop, CH/DHW or demand changes, A57/A58 hour rollover, EEV high-byte changes, R156 selected masks, gaps/reboot/freshness changes. Keep full negative/control windows (ordinary modulation) so tests are not biased. Merge overlapping windows and bound simultaneous events.
+4. Context from existing data: both legacy frequency channels + raw R243/R244 (no relabel), compressor current/voltage, independently metered power, fan raw and legacy scaling, EEV raw 16-bit candidate and legacy low byte, TDEF/TAO/TWI/TWO and independent outside temp, Pd/Ps and their saturation targets, FLimit GPIO and preset, R155/R156/R241 status, heater status and meter evidence. Include individual acquisition ages; do not infer sub-frame ordering across R141/R241.
+5. Predefined acceptance tests: (a) FLimit native bit on/off and during high-frequency defrost override, (b) EEV B4C raw full word vs physical service display (470 candidate), (c) B48/B49 direct service display or physical independent measurement vs raw ramp/command, (d) A57/A58 natural stop/start reset semantics, (e) R156 bit4/11 and R241 bit11 in varied modes, (f) ≥35→30 and exploratory ≥34→30 predictor on subsequent independent data, count TP/FP/missed/censored separately, (g) monitor CPU, RSS, disk writes, frame age/error rates and HA continuity before/after. A50, A51/A52, B59, fan scaling need independent display evidence; do not invent units or decoder changes from correlations.
+6. Only after design approval, inspect actual installed cached-frame hook and implement isolated diagnostic prototype/test fixtures, then stage validation. No forced defrost, cooling, stop, FLimit toggles or safety-contact tests. No production changes in this round.
+
