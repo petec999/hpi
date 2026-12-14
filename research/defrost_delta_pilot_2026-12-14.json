@@ -1,0 +1,496 @@
+{
+  "schema": 1,
+  "date": "2026-12-14",
+  "timezone": "Europe/Warsaw",
+  "source": "HA Recorder time weighted windows, untruncated",
+  "entities": {
+    "tdef": "sensor.haierpi_tdef",
+    "tao": "sensor.haier_history_tao",
+    "outside": "sensor.haierpi_outside_temperature",
+    "hz": "sensor.haierpi_compressor_fact"
+  },
+  "label_definition": "selected event-relative windows, not consecutive time series; lead_5min ends about five minutes before native defrost starts; control_20min ends twenty minutes before the same event; stable_control has no defrost through 13:37. D5 had manual CO interruption later; no population false alarm rate can be derived.",
+  "rows": [
+    {
+      "event": "D1",
+      "kind": "control_20min",
+      "start_utc": "2026-12-14T03:55:07.000Z",
+      "end_utc": "2026-12-14T04:00:07.000Z",
+      "lead_s": 1200.183,
+      "stats": {
+        "tdef": {
+          "mean": -3.165,
+          "min": -3.4,
+          "max": -2.9,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.38,
+          "min": 0.3,
+          "max": 0.5,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 1.08,
+          "min": 1,
+          "max": 1.1,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 65,
+          "min": 65,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.545,
+      "delta_outside": 4.245,
+      "tao_bias": -0.7
+    },
+    {
+      "event": "D1",
+      "kind": "lead_5min",
+      "start_utc": "2026-12-14T04:10:07.000Z",
+      "end_utc": "2026-12-14T04:15:07.000Z",
+      "lead_s": 300.183,
+      "stats": {
+        "tdef": {
+          "mean": -5.802,
+          "min": -7.5,
+          "max": -4.5,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.2,
+          "min": 0.1,
+          "max": 0.3,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.98,
+          "min": 0.9,
+          "max": 1,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 65,
+          "min": 65,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 6.002,
+      "delta_outside": 6.782,
+      "tao_bias": -0.78
+    },
+    {
+      "event": "D2",
+      "kind": "control_20min",
+      "start_utc": "2026-12-14T04:59:06.000Z",
+      "end_utc": "2026-12-14T05:04:06.000Z",
+      "lead_s": 1200.622,
+      "stats": {
+        "tdef": {
+          "mean": -3.505,
+          "min": -3.8,
+          "max": -2.9,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": -0.05,
+          "min": -0.1,
+          "max": 0.1,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.733,
+          "min": 0.7,
+          "max": 0.8,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 61.111,
+          "min": 53,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.455,
+      "delta_outside": 4.238,
+      "tao_bias": -0.783
+    },
+    {
+      "event": "D2",
+      "kind": "lead_5min",
+      "start_utc": "2026-12-14T05:14:06.000Z",
+      "end_utc": "2026-12-14T05:19:06.000Z",
+      "lead_s": 300.622,
+      "stats": {
+        "tdef": {
+          "mean": -7.765,
+          "min": -8.5,
+          "max": -6.8,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": -0.336,
+          "min": -0.5,
+          "max": -0.2,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.661,
+          "min": 0.6,
+          "max": 0.7,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 65,
+          "min": 65,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 7.429,
+      "delta_outside": 8.426,
+      "tao_bias": -0.997
+    },
+    {
+      "event": "D3",
+      "kind": "control_20min",
+      "start_utc": "2026-12-14T06:11:46.000Z",
+      "end_utc": "2026-12-14T06:16:46.000Z",
+      "lead_s": 1200.052,
+      "stats": {
+        "tdef": {
+          "mean": -3.589,
+          "min": -4.1,
+          "max": -3.1,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.085,
+          "min": -0.1,
+          "max": 0.3,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.835,
+          "min": 0.8,
+          "max": 0.9,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 61.752,
+          "min": 53,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.674,
+      "delta_outside": 4.424,
+      "tao_bias": -0.75
+    },
+    {
+      "event": "D3",
+      "kind": "lead_5min",
+      "start_utc": "2026-12-14T06:26:46.000Z",
+      "end_utc": "2026-12-14T06:31:46.000Z",
+      "lead_s": 300.052,
+      "stats": {
+        "tdef": {
+          "mean": -7.953,
+          "min": -8.6,
+          "max": -7.4,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": -0.366,
+          "min": -0.6,
+          "max": -0.2,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.8,
+          "min": 0.8,
+          "max": 0.8,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 65,
+          "min": 65,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 7.587,
+      "delta_outside": 8.753,
+      "tao_bias": -1.166
+    },
+    {
+      "event": "D4",
+      "kind": "control_20min",
+      "start_utc": "2026-12-14T07:43:39.000Z",
+      "end_utc": "2026-12-14T07:48:39.000Z",
+      "lead_s": 1200.998,
+      "stats": {
+        "tdef": {
+          "mean": -3.598,
+          "min": -4.1,
+          "max": -3.2,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.143,
+          "min": -0.1,
+          "max": 0.3,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.884,
+          "min": 0.8,
+          "max": 0.9,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 45,
+          "min": 45,
+          "max": 45,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.741,
+      "delta_outside": 4.482,
+      "tao_bias": -0.741
+    },
+    {
+      "event": "D4",
+      "kind": "lead_5min",
+      "start_utc": "2026-12-14T07:58:39.000Z",
+      "end_utc": "2026-12-14T08:03:39.000Z",
+      "lead_s": 300.998,
+      "stats": {
+        "tdef": {
+          "mean": -5.797,
+          "min": -6.4,
+          "max": -5.4,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.059,
+          "min": -0.1,
+          "max": 0.2,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 0.94,
+          "min": 0.9,
+          "max": 1,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 41.05,
+          "min": 38,
+          "max": 45,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 5.856,
+      "delta_outside": 6.737,
+      "tao_bias": -0.881
+    },
+    {
+      "event": "D5",
+      "kind": "control_20min",
+      "start_utc": "2026-12-14T09:59:39.000Z",
+      "end_utc": "2026-12-14T10:04:39.000Z",
+      "lead_s": 1200.076,
+      "stats": {
+        "tdef": {
+          "mean": -5.544,
+          "min": -5.8,
+          "max": -5.1,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.457,
+          "min": 0.3,
+          "max": 0.5,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 1.305,
+          "min": 1.2,
+          "max": 1.4,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 44.583,
+          "min": 40,
+          "max": 45,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 6.001,
+      "delta_outside": 6.849,
+      "tao_bias": -0.848
+    },
+    {
+      "event": "D5",
+      "kind": "lead_5min",
+      "start_utc": "2026-12-14T10:14:39.000Z",
+      "end_utc": "2026-12-14T10:19:39.000Z",
+      "lead_s": 300.076,
+      "stats": {
+        "tdef": {
+          "mean": -5.401,
+          "min": -5.7,
+          "max": -5.2,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 0.5,
+          "min": 0.4,
+          "max": 0.6,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 1.472,
+          "min": 1.4,
+          "max": 1.5,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 32,
+          "min": 32,
+          "max": 32,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 5.901,
+      "delta_outside": 6.873,
+      "tao_bias": -0.972
+    },
+    {
+      "event": "daytime",
+      "kind": "stable_control",
+      "start_utc": "2026-12-14T11:10:00.000Z",
+      "end_utc": "2026-12-14T11:15:00.000Z",
+      "lead_s": null,
+      "stats": {
+        "tdef": {
+          "mean": -2.507,
+          "min": -3.2,
+          "max": -1.8,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 1.1,
+          "min": 0.9,
+          "max": 1.3,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 1.77,
+          "min": 1.7,
+          "max": 1.8,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 54.659,
+          "min": 43,
+          "max": 65,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.607,
+      "delta_outside": 4.277,
+      "tao_bias": -0.67
+    },
+    {
+      "event": "daytime",
+      "kind": "stable_control",
+      "start_utc": "2026-12-14T11:40:00.000Z",
+      "end_utc": "2026-12-14T11:45:00.000Z",
+      "lead_s": null,
+      "stats": {
+        "tdef": {
+          "mean": -1.552,
+          "min": -1.8,
+          "max": -1.2,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 1.39,
+          "min": 1.3,
+          "max": 1.5,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 2.02,
+          "min": 1.9,
+          "max": 2.1,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 40,
+          "min": 40,
+          "max": 40,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 2.942,
+      "delta_outside": 3.572,
+      "tao_bias": -0.63
+    },
+    {
+      "event": "daytime",
+      "kind": "stable_control",
+      "start_utc": "2026-12-14T12:05:00.000Z",
+      "end_utc": "2026-12-14T12:10:00.000Z",
+      "lead_s": null,
+      "stats": {
+        "tdef": {
+          "mean": -1.669,
+          "min": -1.9,
+          "max": -1.4,
+          "coverage": 1
+        },
+        "tao": {
+          "mean": 1.37,
+          "min": 1.2,
+          "max": 1.6,
+          "coverage": 1
+        },
+        "outside": {
+          "mean": 2.184,
+          "min": 2.1,
+          "max": 2.2,
+          "coverage": 1
+        },
+        "hz": {
+          "mean": 40,
+          "min": 40,
+          "max": 40,
+          "coverage": 1
+        }
+      },
+      "complete": true,
+      "delta_native": 3.039,
+      "delta_outside": 3.853,
+      "tao_bias": -0.814
+    }
+  ]
+}
