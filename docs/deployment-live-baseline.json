@@ -2,7 +2,7 @@
   "schema": 1,
   "observed_at_utc": "2026-12-14T10:55:58.692Z",
   "timezone": "Europe/Warsaw",
-  "verification_status": "deployment_verified_recorder_sampling_unverified",
+  "verification_status": "deployment_and_recorder_function_verified",
   "source": "HA maintenance adaptive-info/plan/report and HA entity readback",
   "main": {
     "path": "/opt/haier/main.py",
@@ -120,9 +120,20 @@
     }
   },
   "recorder": {
-    "sampling_verified": false,
+    "sampling_verified": true,
     "summary_available": false,
     "defrost_trace_advertised": true,
-    "limitation": "bounded report may omit entire defrost_trace section; do not infer recorder stopped or started from installation alone"
+    "limitation": "bounded report may omit trace; raw capture prefix hash is supplied by operator analyzer and not independently recomputed; full growing journal stays local",
+    "verified_session": "c9f251d96b1f41dfb840a749fd0c207d",
+    "verification_evidence": "docs/native-d6-evidence-2026-12-14.json",
+    "observed_complete_line_prefix_sha256": "b57ae8c43c530dd393262852f0846bbe77e1c73f8363eec0fd60c9da27358b50",
+    "observed_complete_line_prefix_bytes": 9149951,
+    "unique_stored_rows": 6314,
+    "event_window_rows": 1718,
+    "verification_scope": "D6 raw frames and accepted/stored samples verified by operator-provided local analyzer; ongoing recorder status separately checked by HA",
+    "latest_health_check": {
+      "at": "2026-12-14T13:31:13.095Z",
+      "summary": null
+    }
   }
 }
