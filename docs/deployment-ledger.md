@@ -44,3 +44,7 @@ Stan o 11:55:58 CET: Adaptive Auto, ready, brak fault/pending/blocker, CO ON, de
 - **failed / partial / unverified** — zachowaj dowody i nie uruchamiaj ponownie w ciemno.
 
 Rejestr nie zawiera poświadczeń. Zmiany dokumentacji nie wymagają restartu ani zmian ustawień pompy.
+
+## 2026-12-14 — potwierdzenie działania rejestratora
+
+Native Frame Watch v0.2: **function verified**. Sesja c9f251d96b1f41dfb840a749fd0c207d, surowe ramki D6 pozyskane przez lokalny analizator odczytowy. Zgłoszona przez analizator suma SHA-256 pełnych linii prefiksu rosnącego pliku: b57ae8c43c530dd393262852f0846bbe77e1c73f8363eec0fd60c9da27358b50 (9 149 951 bajtów; nie suma całego późniejszego pliku, nie przeliczona niezależnie w HA). 6314 unikalnych zapisanych próbek, 1718 w oknie D6. Źródło i wyniki: [native-d6-evidence-2026-12-14.json](native-d6-evidence-2026-12-14.json), [notatki badawcze](defrost-investigation-2026-12-14.md). Aktualizacja wcześniejszego statusu „rejestracja niezweryfikowana” w tym rejestrze i bazie JSON. Ponowny odczyt produkcji potwierdził niezmienione sumy wszystkich 15 modułów i main, tę samą invocation, applied, service active, Auto/ready i brak fault. Bez zmian produkcji, restartu i zmiany dekodera. Bieżące działanie rejestratora odróżniać od historycznie potwierdzonego zapisu.
