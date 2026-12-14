@@ -113,7 +113,7 @@ class CoreTests(unittest.TestCase):
     def test_normal_32_to_30_not_predictor(self):
         self.c.feed(row(1,frame(f=32)))
         self.c.feed(row(2,frame(f=30)))
-        self.assertEqual(self.c.events,0)
+        self.assertEqual(self.out[-1]["events"], ["ordinary_30hz_control"])
 
     def test_34_rule_is_separate(self):
         self.c.feed(row(1,frame(f=34)))
@@ -125,7 +125,7 @@ class CoreTests(unittest.TestCase):
     def test_ring_bound(self):
         self.c = m.Core(lambda x: None)
         for i in range(1,2000):
-            self.c.feed(row(i,mono=i*.5))
+            self.c.feed(row(i,mono=float(i)))
         self.assertLessEqual(len(self.c.ring),m.RING_MAX)
         self.assertLessEqual(len(self.c.persisted_recent),m.RING_MAX)
 
@@ -160,6 +160,15 @@ class WorkerTests(unittest.TestCase):
                     m.Journal(p,"two")
             finally:
                 j.close()
+
+    def test_trial_claim_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"capture"
+            j=m.Journal(p,"one","test")
+            j.close()
+            with self.assertRaises(FileExistsError):
+                m.Journal(p,"two","test")
+            self.assertEqual(len(list(p.glob("capture-*.jsonl"))),1)
 
     def test_quota(self):
         with tempfile.TemporaryDirectory() as d:
