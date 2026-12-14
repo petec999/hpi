@@ -809,3 +809,29 @@ New negative controls: FACT 40→38→36→34→32→30→28→26→24→22→20
 Exact event-relative TAO bias pre -1.128 K, post 0–5 +3.291, 5–10 +0.032, 10–15 -0.607 K; post first-five-minute TAO max 6.6 C, TDEF max 40.7 C. Confirms transient local warming, not fixed calibration offset.
 
 Maintenance plan/info/report read 19:12–19:16 CET: applied/install_ok/co_restore_confirmed true; exact main and all 15 module hashes match current baseline, unchanged invocation e4bcaacae28a46ec914e701bb71b256c, service active. CO ON/CWU OFF, queue OFF/current=0, both frequency labels 40, defrost OFF, Adaptive auto/ready and no fault/pending/blocker, latest R141/R241 age 0.1/0 s. Two bounded report reads omit defrost_trace; no fresh NFW counters, raw D8 frames or CRC/short-frame snapshot from these reports. Prior confirmed quota stop 17:05 remains historical evidence; D8 occurred after stop. Diagnostic stability latest sample RSS 71073792 B (~67.78 MiB vs baseline 65.67), threads 8 vs 7, daily write extrapolation 93584500 B vs 30658799 baseline; incomplete 30 samples/26475 s, max gap 927 s, includes earlier trial. No diagnostic warnings. No production/code/actuator/queue/permission/restart/baseline changes.
+
+
+## 21:13 CET — five additional ramps to 20 Hz without defrost
+
+Plan f288587b2c301ed41057b67127631683. Sources: HA Recorder seven untruncated ten-minute chunks 20:00–21:10 CET, eight required entities; separate untruncated history of FLimit GPIO/reported flag, preset, preset/FLimit/curve modes, heating curve value and FLimit threshold. All eight primary entities have 100% time coverage. CO ON, CWU OFF, defrost OFF, no compressor zero, FLimit ON, preset quiet, preset/FLimit/curve modes manual, curve 30.0 C, FLimit threshold -1.0 C throughout observed interval. No observed changes to these settings; not a claim that every possible input was unchanged. First two endpoints overlap previous run's follow-up; evaluate only once when aggregating. Legacy channel labels retained.
+
+| End CET | TDEF C | TAO C | Independent C | Independent-TDEF K | TAO-TDEF K | TAO-independent K | TDEF endpoint trend K/min | FACT/FSET mean Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+|20:05|-2.066|1.330|2.159|4.225|3.396|-0.829|-0.12|40/40|
+|20:10|-2.694|1.370|2.200|4.894|4.064|-0.830|-0.12|40/40|
+|20:15|-3.260|1.310|2.210|5.470|4.570|-0.900|0.08|35.486/35.627|
+|20:20|-1.778|1.350|2.292|4.070|3.128|-0.942|0.38|29.461/29.427|
+|20:25|-2.105|1.520|2.390|4.495|3.625|-0.870|-0.54|39.670/39.684|
+|20:30|-3.426|1.360|2.420|5.846|4.786|-1.060|0.08|35.911/36.021|
+|20:35|-1.790|1.460|2.461|4.251|3.250|-1.001|0.42|29.322/29.277|
+|20:40|-2.318|1.620|2.482|4.800|3.938|-0.862|-0.54|40/40|
+|20:45|-3.163|1.450|2.540|5.703|4.613|-1.090|0.48|30.181/30.332|
+|20:50|-1.411|1.600|2.580|3.991|3.011|-0.980|0.10|33.923/33.855|
+|20:55|-3.506|1.610|2.610|6.116|5.116|-1.000|-0.66|38.740/38.804|
+|21:00|-1.977|1.510|2.663|4.640|3.487|-1.153|0.36|24.501/24.517|
+|21:05|-2.386|1.800|2.724|5.110|4.186|-0.924|-0.34|40/40|
+|21:10|-3.405|1.770|2.805|6.210|5.175|-1.035|0.54|29.884/30.028|
+
+All 12 main windows qualify by mean TDEF<=0 and compressor running, neither frozen threshold fires, no onset within next two completed windows for any of the 12; 21:05/21:10 follow-ups themselves censored. No new hit/miss/false alarm for temperature thresholds; prospective unique event detection D6–D8 remains 0/3 for each. Running observed 70 min, cold running 68.936 min (not a firmware timer). New negative controls: FACT reaches 20 Hz at 20:15:25.128, 20:30:42.855, 20:44:01.564, 20:56:39.786 and 21:08:58.066. First four return to 40 at 20:18:12.014, 20:33:16.325, 20:47:02.882 and 20:59:53.437; fifth return not covered by closed windows, live 40/40 at 21:12:51. No defrost through 21:10; descending exact 32→30 crossings at 20:13:46.234, 20:42:21.657, 20:54:59.818 and 21:07:18.169 all have full subsequent 60s OFF coverage, while second ramp skips 30 in FACT (31→29). No direct >=35→30 event in this interval. Ramp to 20 repeats roughly every 12–15 min after first occurrence, with temporary coil warming and approach reduction; increasingly large peak approach despite rising independent temperature. Repeated ramps are not sufficient predictors of defrost and cannot be attributed to a specific OEM pressure/temperature control without independent evidence. Do not tune thresholds.
+
+Live HA plan/info/report at ~21:12 CET: exact plan/digest applied, install_ok/co_restore_confirmed true, main and all 15 module hashes match baseline, invocation unchanged e4bcaacae28a46ec914e701bb71b256c, service active. CO ON/CWU OFF, queue OFF, 40/40, defrost OFF, Auto/ready and fault/pending/blocker clear, R141/R241 age 0.1/0.3s. RSS 72863744 B (69.49 MiB, +5.81% versus baseline 68861952 B), threads 9 vs 7, serial CRC/short_frames/write_failures/write_timeouts 0, reconnects 1, uptime 33736s, write_bytes 30760960 B, lifetime extrapolation 78781635 B/day including earlier trial, not steady post-trial consumption. Diagnostic warnings empty. Bounded report again omits defrost_trace; no fresh NFW counters or new raw frames. Prior quota termination remains confirmed historically; no rearm. No changes to production, settings, code, queue, permissions, baseline or schedule.
