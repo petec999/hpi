@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "observed_at_utc": "2026-12-14T10:55:58.692Z",
+  "timezone": "Europe/Warsaw",
+  "verification_status": "deployment_verified_recorder_sampling_unverified",
+  "source": "HA maintenance adaptive-info/plan/report and HA entity readback",
+  "main": {
+    "path": "/opt/haier/main.py",
+    "sha256": "6e71512f82646f64762bb74d055a7751327ee315f5808f5be3ae049dc09e5a67",
+    "bytes": 1060381,
+    "previous_sha256": "a7af93fb618485d5c83d42b05a345bb00813f71263b7a4d3d07f83a1d9d64696",
+    "embedded_modules_sha256": {
+      "_hpi_adaptive_policy": "d766faf8a661a566a34f8d10d514c29ba0056b11a938260474a60de42510a7dd",
+      "_hpi_curve_advisor": "675f2141606f2c3bdf2ab574918096bc149455618c0da3bf77973728050d4707",
+      "_hpi_curve_comparison": "38fd7518f3b8c23932a91c17314e340b3af839507651199eb44e1521ace838b1",
+      "_hpi_curve_archive": "ceffa3433e82f6db11322d8017deaaac8c6e555e52a1e6ae2f82b4473818682e",
+      "_hpi_adaptive_energy": "c29f9c0afe4a59107bb5571a9f74b5ed661b033471620f2d232fc57876a956af",
+      "_hpi_native_provenance": "ad6d1a0439defa3ce9947599a3d373aa3a2b67c268570be5518d16e21fe73deb",
+      "_hpi_diagnostic_advisors": "f3bce58a29b4ad3dc2885239b8cdc47d6629a7d470bfe7549fba8de7a0f86fd4",
+      "_hpi_unified_shadow": "2f636d8e4fecb9da293deb8fca166c2685af62ecfdf9cb93873acb2498f8d104",
+      "_hpi_stop_predictor_shadow": "4c8c0edf3a52bfbaadb8014acf92ca02d57a78d78de4da25cc7dbf011da9d688",
+      "_hpi_stop_history": "ddbb61969370bdf805033b51e6c89c5618a0fd2ebdd247b200a88b1e2a656da3",
+      "_hpi_unified_coordinator_shadow": "4c34372ff1be473406b57ce770ba949cec5ea2e1fef38df4f6d82facecd4b4ba",
+      "_hpi_stop_forecast_audit": "83d4d2c716688937394c286e03d8c3bc43a69f6fe63190654babf5ab1b054255",
+      "_hpi_unified_history": "a35ab17a1d47a04684a2bb870de7be2739690c7f51ce35ed470d585f88874386",
+      "_hpi_unified_up_recheck": "f3fbdb2b1cce28f573717cc3c6617ea74be3a4e90c032a811c518377065b6778",
+      "_hpi_adaptive_runtime": "d4f69aa7da4c8cc1cee079edc79627f236f288db38f911a9b13d4199dd2b5251"
+    },
+    "supported_update_modules": [
+      "_hpi_adaptive_policy",
+      "_hpi_adaptive_runtime",
+      "_hpi_diagnostic_advisors",
+      "_hpi_native_provenance",
+      "_hpi_stop_forecast_audit",
+      "_hpi_stop_history",
+      "_hpi_stop_predictor_shadow",
+      "_hpi_unified_coordinator_shadow",
+      "_hpi_unified_history",
+      "_hpi_unified_shadow",
+      "_hpi_unified_up_recheck"
+    ]
+  },
+  "gateway": {
+    "path": "/usr/local/sbin/haierpi-maintenance-v2",
+    "sha256": "d94c50d936de2e091f312e88a5faf99a8afa33e18609dec9ef07ecc8035d98c2",
+    "verification": "last verified locally by operator on 2026-12-14; independently reproduced from pinned original and reviewed patch; not a new local hash read",
+    "report_revision": "unified_audit_v01",
+    "original": {
+      "commit": "cef63f4d2d4f635c54ea7e608586e95773fbca1b",
+      "sha256": "da9bb576a229c9ca0b43c71e66af56dc89b777d113ad8afa3e063cae780e6184"
+    },
+    "audit_patch": {
+      "commit": "bc9234adabd8962e3af9574315207c3fa02f3b22",
+      "path": "tools/install-maintenance-v2-audit-report.py",
+      "sha256": "46b659247dffcd382f0f18e4b5459b244303e26d750517d50c044784ff76342b"
+    }
+  },
+  "maintenance_base": {
+    "path": "/var/lib/haierpi-maintenance-v2/base.py",
+    "sha256": "854294e6368e24e8aa82c30c9dd91f76d1f3c86034f1d77dd4a790fa70c5f347",
+    "verification": "last verified locally by operator on 2026-12-14; not a new local hash read"
+  },
+  "service": {
+    "state": "active",
+    "invocation_id": "e4bcaacae28a46ec914e701bb71b256c",
+    "previous_invocation_id": "66c2150309d04e1490a8d1a8de67ec5f"
+  },
+  "deployment": {
+    "name": "Native Frame Watch v0.2",
+    "state": "applied",
+    "plan_id": "f288587b2c301ed41057b67127631683",
+    "digest": "f7273d6bb4409f13f95d5f498b0ce0eb0f307675692dc4b60fa6a7eb8b00ac02",
+    "source_commit": "47f6bcc96fc876abd7406e188a469fe1cfc60192",
+    "manifest_sha256": "b063c95050da8fbb8f2d9aed4f610695903cfea8465f512737f524f89f5a523b",
+    "changed_modules": [
+      {
+        "name": "_hpi_adaptive_runtime",
+        "new_sha256": "d4f69aa7da4c8cc1cee079edc79627f236f288db38f911a9b13d4199dd2b5251",
+        "old_sha256": "54a5482827c09882fa1cc459df5b4c023247a774735ea86f4aa240ce27f0a07d"
+      }
+    ],
+    "mode": "local_attended_manual_co_pause",
+    "started_at_utc": "2026-12-14T10:48:39.090Z",
+    "finished_at_utc": "2026-12-14T10:52:25.341Z",
+    "install_ok": true,
+    "co_restore_confirmed": true,
+    "installer": {
+      "commit": "1386c551591d9d88586f4f4ac68667b1c9d19e52",
+      "path": "research/install_native_frame_watch_manual_pause.py",
+      "sha256": "27acfcbe6a6f589a63fc8e7836299189e5a46c691267bf15de1d8cffc05e6ae4",
+      "ci_run": 49267453521,
+      "ci_status": "success",
+      "co_off_timeout_seconds": 900
+    }
+  },
+  "health": {
+    "adaptive": {
+      "control": "auto",
+      "ready": true,
+      "fault": null,
+      "pending": false,
+      "activation_blocker": null
+    },
+    "frames": {
+      "r141": {
+        "age_s": 0.2,
+        "fresh": true
+      },
+      "r241": {
+        "age_s": 0,
+        "fresh": true
+      }
+    },
+    "context": {
+      "co": "on",
+      "fact": "40.0",
+      "fset": "40.0",
+      "defrost": "off",
+      "queue": "off"
+    }
+  },
+  "recorder": {
+    "sampling_verified": false,
+    "summary_available": false,
+    "defrost_trace_advertised": true,
+    "limitation": "bounded report may omit entire defrost_trace section; do not infer recorder stopped or started from installation alone"
+  }
+}
