@@ -734,3 +734,29 @@ D7 native onset 16:11:39.610282 CET; still ON at 16:13:08, end/recovery censored
 HA frequency channel FACT 40→38 at 16:10:11.121083, 38→30 at 16:11:09.851075, 29.759 s before D7 onset. FSET first reaches 30 at 16:11:14.992164, 24.618 s before onset. FACT reaches 80 at 16:12:13.698, FSET at 16:12:37.407; FLimit remained ON. Same ~30 s lead as D6 in FACT channel, no label reassignment or proof of OEM command without raw/display confirmation. No changes to thresholds.
 
 Live plan applied/install_ok/co_restore_confirmed true, digest matches, main and 15 embedded module hashes match baseline, invocation e4bcaacae28a46ec914e701bb71b256c unchanged, service active. CO ON/CWU OFF, queue OFF/current=0, 80/80 Hz during D7, R141/R241 age 0.2/0.1 s, Adaptive auto, fault=null, pending=false, ready=false with explicit blocker 'Trwa odszranianie' (expected during native defrost). Bounded report twice omitted defrost_trace despite advertised availability: current NFW counters, raw D7 frames, current CRC/short-frame counts and trial end not independently available. Historical local D6 evidence remains valid. Stability diagnostics latest sample RSS 69455872 B (66.24 MiB vs baseline 65.67 MiB), threads 9 vs 7, extrapolated writes 115558694 B/day vs 30658799 baseline (3.77x), 18 samples over 15505 s, max gap 919 s, incomplete coverage, no diagnostic warnings. Not an instantaneous resource read or measured daily write total. No production/code/control/restart/queue/baseline changes.
+
+
+## 17:13 CET — D7 completed; recovery and prospective continuation
+
+Plan f288587b2c301ed41057b67127631683. Sources: HA Recorder untruncated 10-minute chunks 16:00–17:10 CET, eight entities defined above; HA maintenance plan/info/report and entity template at 17:12–17:13 CET. Full recorded coverage in all windows; time-weighted means, TDEF endpoint trend. Prior 16:05/16:10 windows repeated only to make the hourly series complete; no double counting D7 as a new miss. Exclude windows intersecting defrost or first 15 minutes after its end (conservative observational recovery guard, not a proposed controller setting).
+
+| End CET | TDEF C | TAO C | Independent C | Independent-TDEF K | TAO-TDEF K | TAO-independent K | TDEF trend K/min | FACT/FSET Hz | Context |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+|16:05|-1.841|1.110|2.051|3.892|2.951|-0.941|0.02|40/40|heating|
+|16:10|-1.923|1.130|1.989|3.912|3.053|-0.859|-0.08|40/40|heating|
+|16:15|0.418|1.329|1.970|1.552|0.911|-0.641|1.90|60.029/57.847|defrost|
+|16:20|9.889|5.328|2.066|-7.823|-4.561|3.262|-1.36|34.267/35.480|defrost/recovery|
+|16:25|0.337|2.903|2.020|1.683|2.566|0.883|-0.18|38.644/38.596|recovery|
+|16:30|-1.220|1.430|1.911|3.131|2.650|-0.481|-0.20|40/40|recovery|
+|16:35|-1.366|1.120|1.890|3.256|2.486|-0.770|0.02|40/40|recovery overlap|
+|16:40|-1.413|1.020|1.810|3.223|2.433|-0.790|-0.04|40/40|heating|
+|16:45|-1.453|1.020|1.838|3.291|2.473|-0.818|0|40/40|heating|
+|16:50|-1.469|1.070|1.860|3.329|2.539|-0.790|0|40/40|heating|
+|16:55|-1.502|1.060|1.900|3.402|2.562|-0.840|-0.02|40/40|heating|
+|17:00|-1.487|1.100|1.911|3.398|2.587|-0.811|0.02|40/40|heating|
+|17:05|-1.517|1.060|1.890|3.407|2.577|-0.830|0|40/40|heating, censored|
+|17:10|-1.539|1.170|1.900|3.439|2.709|-0.730|0|40/40|heating, censored|
+
+D7 ON 16:11:39.610282, OFF 16:16:15.333431 CET, duration 275.723149 s. FACT 80→60 at 16:15:21.167386, 60→30 at 16:15:45.894085 (29.439346 s before OFF); FSET reaches 30 at 16:16:01.359710 (13.973721 s before OFF). Repeated approximately 30 s terminal phase in FACT, comparable to raw D6 terminal lead 29.784 s, not exact equality or independent physical channel validation. Both channels return to 40 by 16:20:51.132. No subsequent onset through 17:10. CO ON/CWU OFF throughout; after D7 end, observed running 53.744 min and cold-running 45.800 min through 17:10 (includes cold portions of recovery, not an OEM timer). TAO-independent bias before D7 -0.922 K; event-relative 0–5, 5–10, 10–15 min after OFF +3.434, +0.286, -0.587 K respectively; TAO peaks 6.7 C in first interval while independent outside 2.0–2.1 C. Reinforces transient contamination observed at D6. Neither frozen flag fired in eligible windows. Two pre-D7 endpoints 16:05/16:10 predict no event despite D7 within next 10 min (same one unique missed event already counted); five eligible 16:40–17:00 endpoints have no onset within observed next 10 min, no alarm or false alarm; 17:05/17:10 horizons censored. Do not infer population accuracy or tune thresholds.
+
+Live plan applied/install_ok/co_restore_confirmed true, digest matches, main and 15 module hashes match baseline, invocation unchanged e4bcaacae28a46ec914e701bb71b256c, service active. CO ON, CWU OFF, both frequency channels 40, defrost OFF, queue OFF/current=0, Auto/ready, fault/pending/blocker clear, R141/R241 age 0.1/0.3 s. Instantaneous storage diagnostics RSS 70234112 B (66.98 MiB vs baseline 65.67 MiB), threads 7 (back to baseline from 8–9), CRC/short_frames/write_failures/write_timeouts 0, reconnects 1, write_bytes 26677248 B over 19342 s, extrapolated 119166116 B/day (~3.89x baseline), not measured daily consumption or recorder-only bytes. Two bounded reports omit defrost_trace again. Return to baseline thread count is compatible with worker completion but is not proof; state/stop_reason, current counters, 6 h/16 MiB trial completion and D7 raw frames remain unverified. Historical D6 local evidence remains valid. No production, code, actuator, queue, permissions, restart or baseline changes.
