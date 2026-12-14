@@ -410,3 +410,59 @@ Existing authorized shell_command.haierpi_maintenance_adaptive_report returned a
 - Priority remains independent confirmation of target/actual frequency and EEV width, then native FLimit acceptance on natural transitions. Keep A50, R156 and header fields explicitly provisional.
 
 No control operation, HA change, Adaptive change, new watcher, service restart or register write performed. Only documentation updated.
+
+## Follow-up 09:00 CET — physical validation of pressure decoding and measured TAO recovery
+
+Scope: passive native GET snapshots and untruncated Recorder only. No monitor rearm/redesign, no new bus master, controller/HA/Adaptive changes or writes. All local times CET, 2026-12-14.
+
+### Latest natural operating evidence
+
+Recorder check through 08:59:51: no further defrost since 07:41:31; Turbo and FLimit ON since 08:13:38.929; CH valve unchanged, heater OFF, one compressor start since reset. Snapshot 08:59:55.727: R155=0016, R150=0400, R151=0408, R141=0400, R241=0600, R243=002D, R244=2D18, R245=0000, R246=5477. No independent FLimit OFF edge or compressor stop/start yet. At 09:00:46.582 R150/R151 still 0400/0408, reported diagnostic runtime nearby 15587.952 s (4.330 h); R253=F000 (TAO raw 0), R254=C60E. Previous 08:59:55.727 R253=FFFF and R254=C70E; TDEF candidate signed U2 0xFC7=-5.7°C, contemporaneous Recorder TDEF=-5.7; TS from R251=B4F2/R252=18C2 is 0xFC2=-6.2°C, Recorder=-6.2. Supports already corrected signed U2 interpretation; do not treat as newly discovered production sign bug. Direct TAO history not returned, so cannot prove exact zero-crossing correspondence from those snapshots; 30-second history helper used below.
+
+### Manufacturer family and fluid confirmation
+
+Official Haier ATW SYJS-2021.B manual printed page 2 (PDF index 3), model nomenclature explicitly identifies F as MRV-S for AU082FYCRA(HW), C as R32. Printed p9 (PDF index10) confirms AU082 uses R32, 1.15 kg, motor 160–850 rpm. Screenshots inspected:
+https://www.haier-ac.pl/wp-content/uploads/materialy/instrukcje/pompy_ciepla/2023_haier_instrukcja_serwisowa_pompa_ciepla_super_aqua_co_cwu.pdf#page=4
+https://www.haier-ac.pl/wp-content/uploads/materialy/instrukcje/pompy_ciepla/2023_haier_instrukcja_serwisowa_pompa_ciepla_super_aqua_co_cwu.pdf#page=11
+This makes the previously found MRV-S service specification of 470 PMV pulses during defrost a more relevant cross-family clue for B4C width. Shared platform naming is not proof of shared firmware/decoder.
+
+### Physical validation of pressure and saturation-temperature mapping
+
+Source: Arkema Forane Refrigerants Pressure Temperature Chart, R32 PSIG column, PDF page 1 visually inspected:
+https://forane.arkema.com/files/live/sites/fluorogases_forane_arkema/files/downloads/literature/forane-refrigerants-pressure-temperature-chart.pdf
+Used piecewise linear interpolation in published 5°F samples and conversion 1 psi=0.0689475729 bar. Compare all 26 exposed native rows from completed third-defrost capture, not a new experiment:
+- R247 high ×0.2 = Pd actual; R249 low ×0.2 = Ps actual.
+- R246 low ×0.2 = Pd target; R249 high ×0.2 = Ps target.
+- Saturation temperatures unpacked with standard signed12 U2 using R247/R248 for Pd and R250/R251 for Ps, per existing public decoder field order.
+- Compared decoded pressure against R32 saturation pressure inferred from corresponding native saturation temperature, separately as gauge and as absolute (reference 1.01325 bar offset). No fitting parameters.
+
+| Series | Rows | Mean signed error vs R32 gauge, bar | MAE gauge, bar | MAE assuming absolute, bar |
+|---|---:|---:|---:|---:|
+| Actual Pd | 26 | -0.0109 | 0.0589 | 1.0241 |
+| Actual Ps | 26 | +0.0322 | 0.0571 | 0.9810 |
+| Target Pd | 26 | +0.0200 | 0.0200 | 0.9933 |
+| Target Ps | 26 | -0.0868 | 0.0868 | 1.1001 |
+
+Actual gauge maximum absolute residuals Pd 0.1066 bar, Ps 0.1049 bar. On/off subsets also fit gauge similarly (OFF Pd/Ps MAE 0.0526/0.0526 bar, ON 0.0652/0.0616). Strong evidence of correct pressure scaling and packed saturation field order, and that reported pressures are gauge (barg), not absolute. This does not independently calibrate pressure transducers: the saturation temperatures may be internally derived from those same transducers. Do not count pressure and saturation temperature as independent physical evidence of refrigerant charge/faults.
+
+Example 07:34:49 Pd=21.4 barg, Ps=4.6 barg; physical compression ratio using absolute reference pressure (21.4+1.01325)/(4.6+1.01325)=3.99, not 4.65. Actual atmospheric pressure can replace standard offset when available and justified. Pressure DIFFERENCE is unaffected by common offset. Inspected existing HPI diagnostics/circuit_telemetry.py on feature/adaptive-learning: derives pressure_delta_mpa, not compression_ratio; no current bug found there from this gauge-vs-absolute distinction. Source: https://github.com/petec999/hpi/blob/feature/adaptive-learning/diagnostics/circuit_telemetry.py . If adding ratio later, use absolute pressures and guard invalid/stale samples.
+
+Important mode-context finding: Pd target 23.8 barg / saturation 40.0°C and Ps target 8.6 barg / saturation 5.6°C remained EXACTLY constant in all 26 exposed samples, including all 13 defrost samples while actual Pd moved 7.2→28.6 and Ps 4.4→16.6 barg. Do not interpret instantaneous target error during reverse cycle as failed pressure regulation. These exposed targets may be retained nominal heating targets or inactive in the defrost mode. No firmware control intent inferred. SH/SC and any target comparisons need phase-aware interpretation and source freshness, not automatic fault alarms during reversal.
+
+### TAO recovery quantified on three independent natural defrosts
+
+Source: untruncated recorder.get_history for sensor.haier_history_tao (30 s helper), sensor.haierpi_outside_temperature and sensor.typ_split_ac_outdoor_temperature, 5 min pre to 30 min post of each event. Weighted pre means from full 300 s coverage. Recovery criterion: earliest start of a subsequent continuous 120 s period for which every TAO segment stays within stated tolerance of the pre-event weighted mean; 1 s evaluation grid applied to 30 s source segments (times approximate to sampling resolution). Not a claim of exact physical stabilization.
+
+| Defrost end | TAO pre mean °C | TAO peak °C | 2°C band recovery | 1°C band recovery | 0.5°C band recovery |
+|---|---:|---:|---:|---:|---:|
+| 05:24:18.530 | -0.079 | 7.6 | 222 s | 312 s | 432 s |
+| 06:28:53.009 | -0.584 | 7.8 | 308 s | 428 s | not within 30 min |
+| 07:41:31.400 | -0.520 | 6.6 | 299 s | 719 s | not within 30 min |
+
+Mean TAO in first 10 min after respective defrosts: 2.231 / 2.470 / 2.460°C. Separate outside-temperature HA sensor means pre→post10: 0.933→0.936, 0.673→0.791, 0.780→0.877°C. Airwell outdoor sensor also changes only modestly (pre→post10 means 0.500→0.650, 0→0.500, 0→0.964°C). The alternative temperature sensors are useful cross-checks, not established calibrated colocated references. Strong evidence TAO local transient persists well after defrost OFF; threshold recovery depends on baseline offset and naturally changing ambient. A fixed 2 min post-watch window does not capture full TAO recovery; even 5 min is insufficient for 1°C criterion in these three events. For later validation design, retain at least 15 min post context (20–30 min desirable), or separate low-rate recovery summaries; avoid forced fixed-time control holds until validated. No Adaptive filter change authorized or implemented.
+
+Heating recovery examples (TWO at event end / +1min / +5min / +10min, helper): D1 20.3 / 27.8 /29.8 /30.9°C; D2 21.9 /29.3 /29.5 /31.9; D3 24.0 /30.9 /30.8 /32.8. Note 30-second helper sampling may miss minima and events occurring between updates. Water heating output begins recovering before TAO has stabilized.
+
+### Remaining limitations and priority
+
+Original reverse-engineering source https://www.elektroda.pl/rtvforum/topic3994059.html post #1 confirms R241 low current error and three history bytes; continuation https://www.elektroda.pl/rtvforum/topic3994059-30.html posts #31–33 confirms signed U2 and duplicated hour counters. Protected attachments still inaccessible. Continued Russian and Chinese searches did not yield exact independent native masks for R155/R156. No new exact semantics assigned for those bits in this round. Preserve the completed native capture. Further validation must compare EEV full word, actual/target frequency and native FLimit edges to independent physical/service data, and maintain mode-aware pressure and TAO analysis. Monitor not rebuilt yet per user instruction.
