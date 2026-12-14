@@ -24,3 +24,4 @@ jobs:
           python3 research/build_native_frame_trial.py /tmp/nfw-base.py maintenance/adaptive-updates/_hpi_adaptive_runtime.py --check
           python3 research/test_native_frame_integration.py
       - run: python3 research/test_native_frame_co_pause.py
+      - run: python3 research/test_native_frame_manual_pause.py
