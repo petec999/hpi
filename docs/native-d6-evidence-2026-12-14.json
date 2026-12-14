@@ -1,0 +1,261 @@
+{
+  "schema": 1,
+  "source": "Operator-provided successful output of pinned local read-only analyzer; raw journal not transferred",
+  "analyzer": {
+    "commit": "1ad4c424c7d4e77af1926f71f7dd871d713c4185",
+    "sha256": "c36f759e9cd740047e4eecaf1ace77ac06354f6810e420fb92cb12cd594b91a0"
+  },
+  "meta": {
+    "complete_line_bytes": 9149951,
+    "sha256_complete_line_prefix": "b57ae8c43c530dd393262852f0846bbe77e1c73f8363eec0fd60c9da27358b50",
+    "session": "c9f251d96b1f41dfb840a749fd0c207d",
+    "unique_stored_rows": 6314,
+    "header_wall": 1797245441.9307313
+  },
+  "d6": {
+    "native_on_utc": "2026-12-14T12:53:00.981+00:00",
+    "native_off_utc": "2026-12-14T12:57:31.932+00:00",
+    "native_flag_duration_s": 270.951,
+    "on_uncertainty_previous_R141_s": 1.028,
+    "dense_window_rows": 438,
+    "dense_window_max_gap_s": 1.038,
+    "full_event_window_stored_rows": 1718,
+    "gaps_near_event": [],
+    "freq_edges_by_native_bank": {
+      "freq_A": {
+        "first_30_before_s": -29.759,
+        "first_80_on_s": 33.062,
+        "first_final_30_s": 241.167
+      },
+      "freq_B": {
+        "first_30_before_s": -25.643,
+        "first_80_on_s": 56.763,
+        "first_final_30_s": 256.633
+      }
+    },
+    "eev16_during_counts": [
+      [
+        470,
+        263
+      ]
+    ],
+    "register_edges": {
+      "R101mode": [
+        [
+          -89.335,
+          5
+        ]
+      ],
+      "R141": [
+        [
+          -89.615,
+          1024
+        ],
+        [
+          0,
+          9216
+        ],
+        [
+          270.951,
+          1024
+        ]
+      ],
+      "R144hi": [
+        [
+          -89.615,
+          26
+        ]
+      ],
+      "R155": [
+        [
+          -89.615,
+          22
+        ]
+      ],
+      "R156": [
+        [
+          -89.615,
+          50700
+        ],
+        [
+          0,
+          50716
+        ],
+        [
+          271.986,
+          50700
+        ]
+      ],
+      "R201": [
+        [
+          -89.586,
+          1
+        ]
+      ],
+      "R241": [
+        [
+          -89.508,
+          1536
+        ],
+        [
+          0.11,
+          3584
+        ],
+        [
+          271.06,
+          1536
+        ]
+      ],
+      "R242": [
+        [
+          -89.508,
+          10496
+        ]
+      ],
+      "R243hi": [
+        [
+          -89.508,
+          0
+        ]
+      ],
+      "eev16": [
+        [
+          -89.508,
+          82
+        ],
+        [
+          -11.222,
+          83
+        ],
+        [
+          0.11,
+          470
+        ],
+        [
+          271.06,
+          120
+        ]
+      ],
+      "eev8": [
+        [
+          -89.508,
+          82
+        ],
+        [
+          -11.222,
+          83
+        ],
+        [
+          0.11,
+          214
+        ],
+        [
+          271.06,
+          120
+        ]
+      ]
+    },
+    "counter_edges": {
+      "R149lo_R150hi": [
+        [
+          "2026-12-14T10:50:43.107Z",
+          0
+        ],
+        [
+          "2026-12-14T11:54:44.513Z",
+          1
+        ],
+        [
+          "2026-12-14T12:54:35.748Z",
+          2
+        ]
+      ],
+      "R150lo_R151hi": [
+        [
+          "2026-12-14T10:50:43.107Z",
+          0
+        ],
+        [
+          "2026-12-14T11:54:44.513Z",
+          1
+        ],
+        [
+          "2026-12-14T12:54:35.748Z",
+          2
+        ]
+      ]
+    },
+    "snapshots": [
+      {
+        "name": "pre31",
+        "relative_s": -30.898,
+        "banks_hex": {
+          "R101": "dd05 3c1e 0000 dd01 dd64 641e",
+          "R141": "0400 0000 0050 1a3e e000 d411 2b4a 1144 9c00 0100 0108 0600 0000 01be 0016 c60c",
+          "R201": "0001",
+          "R241": "0600 2900 0026 2618 0000 5277 6611 9054 2b20 f038 e1f1 feeb f00e ee0e d4fa 154e 0000 0000 0806 756e 6fff 0f00"
+        }
+      },
+      {
+        "name": "on",
+        "relative_s": 0,
+        "banks_hex": {
+          "R101": "dd05 3c1e 0000 dd01 dd64 641e",
+          "R141": "2400 0000 0050 1a3e e000 d411 2b45 113e 9900 0100 0108 0600 0000 01be 0016 c61c",
+          "R201": "0001",
+          "R241": "0e00 2900 001e 1e11 0001 d677 4001 90b2 2b40 0038 b0f2 03ed f00c f00e d4fa 0d4d 0000 0000 0806 756e 6fff 0f00"
+        }
+      },
+      {
+        "name": "off30",
+        "relative_s": 241.059,
+        "banks_hex": {
+          "R101": "dd05 3c1e 0000 dd01 dd64 641e",
+          "R141": "2400 0000 0050 1a3e e000 d401 30e6 10a0 2000 0200 0208 0600 0000 01be 0016 c61c",
+          "R201": "0001",
+          "R241": "0e00 2900 001e 3c00 0001 d677 7f11 90aa 2b42 0038 b912 431b 102b 310e d4fa 174d 0000 0000 0806 756e 6fff 0f00"
+        }
+      },
+      {
+        "name": "off",
+        "relative_s": 270.951,
+        "banks_hex": {
+          "R101": "dd05 3c1e 0000 dd01 dd64 641e",
+          "R141": "0400 0000 0050 1a3e e000 d401 2dfd 10dc 1800 0200 0208 0600 0000 01be 0016 c61c",
+          "R201": "0001",
+          "R241": "0600 2900 001e 1e00 0000 7877 8011 90ac 2b66 1038 5612 6616 1043 900e d4fa 144b 0000 0000 0806 756e 6fff 0f00"
+        }
+      }
+    ]
+  },
+  "flimit_comparison": [
+    {
+      "state": true,
+      "ha_utc": "2026-12-14T10:53:43.536092Z",
+      "native_capture_utc": "2026-12-14T10:53:46.856Z",
+      "offset_s": 3.32
+    },
+    {
+      "state": false,
+      "ha_utc": "2026-12-14T11:00:49.810482Z",
+      "native_capture_utc": "2026-12-14T11:00:54.061Z",
+      "offset_s": 4.251
+    },
+    {
+      "state": true,
+      "ha_utc": "2026-12-14T11:22:32.869401Z",
+      "native_capture_utc": "2026-12-14T11:22:36.413Z",
+      "offset_s": 3.544
+    }
+  ],
+  "ha_run_before_d6_s": 7053.398,
+  "limitations": [
+    "Observed journal prefix hash, not independently recomputed here and not hash of entire growing capture",
+    "Selected raw snapshots transcribed from operator result, not entire journal",
+    "Stored row counts differ from accepted sampling count because heartbeat and backfill policy",
+    "Frequency and actuator semantics remain provisional until independent display/physical measurement",
+    "R156 clear observed one sample after R141 clear; no sub-sample physical actuator ordering inferred",
+    "Counter scope/reset semantics not established; 2-hour rollover occurs during D6, not before onset",
+    "No change to live decoder or pump controls"
+  ]
+}
