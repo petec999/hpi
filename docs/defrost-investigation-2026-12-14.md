@@ -228,3 +228,62 @@ All 26 exposed raw edge samples (6 pre / 13 ON / 7 recovery):
 - Snapshot 08:01:35 CET: R150/R151 still 0x0300/0x0308; HA compressor runtime 12013.68 s (3.337 h), one start, compressor 49 Hz, EEV85, pump ON, heater OFF. Supports hour counter hypothesis, not proof; check next rollover without resetting the compressor.
 
 Next high-value tests: independent physical service display observation by qualified technician only, or passive comparison of native frames during naturally occurring defrost, ordinary stop/start, DHW, and seasonally available cooling. No forced cooling in winter, no contact bridging, no new RS485 master, no writes. Before another capture, archive full existing JSONL locally; result API gives bounded edge windows only. No HA or HaierPi operational changes performed during this research.
+
+## Further native-byte-layout investigation — EEV high byte, A51/Tz, runtime words
+
+New evidence from the same completed 134-row passive capture (26 exposed edge-window rows: 6 pre, 13 ON, 7 recovery). No monitor rearm, new bus master, writes, or service changes. Additional read-only snapshot 08:11:29.466 CET: R144=1A3E R145=E000 R146=D411 R149=C400 R150=0300 R151=0308 R152=0600 R153=0000 R245=0000 R246=5377 R254=E30E R255=D4FA R257=0000 R258=0000 R259=0806. No new capture started. Unified Native Evidence export was checked; it contains time/provenance/preset/target metadata, not arbitrary raw register history.
+
+### Important correction: B4C outdoor EEV likely spans two bytes
+
+The earlier R245 bit0 4WV/defrost-status hypothesis is now strongly disfavored. The low byte of R245 immediately precedes the high byte of R246 (known EEV low byte). Treat them as a big-endian unsigned word:
+
+```python
+eev_candidate = ((r[245] & 0xFF) << 8) | (r[246] >> 8)
+```
+
+| Observed phase | Exposed rows | R245 low | R246 high | Legacy PyHaier | Candidate full word |
+|---|---:|---|---|---:|---:|
+| Heating before | 6 | 00 | 52 | 82 | 82 |
+| Defrost | 13 | 01 | D6 | 214 | 470 |
+| Heating recovery | 7 | 00 | 78 | 120 | 120 |
+
+Exact agreement across all 26 exposed rows with this pattern. The old PyHaier GetEEVLevel source reads only the high byte of register 246 (payload index 5). Link: https://github.com/ktostam/PyHaier/blob/master/PyHaier/GetEEVLevel.py . A 16-bit field explains why apparent bit0 in R245 changes at each edge; no need to posit an independent status flag. R245 high remains the known fan2 field. R246 low remains target Pd.
+
+Strong independent corroboration: Haier MRV SII service manual SYJS-08-2017 REV.A, printed p42, section 4.2 explicitly specifies outdoor PMV opening 470 pulses during defrost (PDF page index 43 inspected visually): https://shop.inosens.ch/data/dokumente/00000176/MRV%20S%204_6%20HP.pdf#page=44 . Haier FlexFit service manual page 12 specifies 480-pulse physical range and 470-pulse maximum operating opening: https://www.haierappliances.com/content/downloads/ductless/FlexFit-Multi-Series/Haier_GE_Multi_Service_Manual_4.11.22.pdf#page=12 . Haier ATW SYJS-2021.B p74–75 exposes LEVa1/LEVa2 in pulses; B4C is outdoor EEV opening. Haier MRV oil-return documentation also describes 470 pulses; it is not uniquely a defrost value. Different product family manuals do not by themselves prove our exact field encoding, but the exact 470 result and byte adjacency are substantial converging evidence.
+
+Priority validation: compare native service B4C/LEVa1 reported numeric value against a synchronized raw snapshot in natural defrost or naturally occurring opening above 255. Capture actual raw word and legacy/alternate decoders side by side. Do not write to EEV. Retain R245 low byte as part of B4C candidate, not an asserted 4WV entity. No production decoder changed.
+
+### A51/A52 packed-field hypothesis and unused-sensor sentinels
+
+The manufacturer service codes order A50 target indoor valve SH/SC, A51 indoor PMV opening, A52 freeze sensor Tz, A53/A54 Twi/Two, A55/A56 Thi/Tho. Reference: https://www.haier-ac.pl/wp-content/uploads/materialy/instrukcje/pompy_ciepla/2023_haier_instrukcja_serwisowa_pompa_ciepla_super_aqua_co_cwu.pdf#page=123 (printed p121, inspected screenshot). In the known A53/A54 layout, a shared byte packs the high nibbles of two 12-bit quantities, followed by their low bytes. Apply same construction to immediately preceding bytes R145 high / R145 low / R146 high: E0 00 D4.
+
+```python
+shared = r[145] >> 8
+a51_candidate = ((shared & 0xF) << 8) | (r[145] & 0xFF)
+a52_raw_candidate = ((shared >> 4) << 8) | (r[146] >> 8)
+a52_candidate_c = (a52_raw_candidate - 4096 if a52_raw_candidate & 0x800 else a52_raw_candidate) / 10
+```
+
+Observed in all 26 exposed rows: A51 candidate 0; A52 candidate raw ED4 = -30.0°C. Independently, the earlier B59 packed candidate yields exactly ED4 = -30.0°C. This matching raw pattern is a stronger structural clue than simply interpreting R146 high D4 as 21.2°C. The AU082FYCRA circuit diagram (printed p16) has only one refrigerant PMV; the sensor table (printed p107) lists TAO, TD, TE1, TS, THI, THO, TWI, TWO, but no dedicated Tz/Toil. That does not prove a specific sentinel definition, but suggests these fields may be placeholders for other members of the platform rather than available live sensors on this unit. Compare actual displayed A51/A52/B59, including whether the display marks unavailable. A50 remains unresolved. R144 low 0x3E is immediately before the proposed A51/A52 packing and could be A50 or another field; do not assume 6.2 K, signed offset, or a status bit without independent display and variation. No new entity created.
+
+Signed 12-bit convention: original Elektroda reverse engineer describes conventional two's complement explicitly: https://www.elektroda.pl/rtvforum/topic3994059-30.html post #31. The HPI stable README already states that negative temperature decoding was corrected; do not reopen as a new confirmed production bug without checking installed source.
+
+### A57/A58 runtime word alignment
+
+A55/A56 finish at R149 high (known THO low byte). Immediately after it, a plausible sequence matching service-code order is:
+- A57 candidate unsigned 16-bit word: ((R149 & 255) << 8) | (R150 >> 8)
+- A58 candidate unsigned 16-bit word: ((R150 & 255) << 8) | (R151 >> 8)
+- A59 candidate version raw R151 low (8)
+- A5A candidate version raw R152 high (6)
+- A5B–A5D candidate history bytes R152 low, R153 high, R153 low (all 0).
+At 08:11 both candidates =3; runtime HA ~12614 s at nearby reading. Possible distinct cumulative/continuous counters that coincide in uninterrupted first run; original forum reverse engineer calls them duplicated compressor hours since start, so actual reset semantics still unresolved. Observe natural next rollover and naturally occurring stop/start, no forced restart. B5D/B5E structural 16-bit candidates R257/R258 remain 0. No reliable total-lifetime runtime established.
+
+### Remaining R156, R241 and other scale checks
+
+R241 bit11 still best outdoor defrost candidate; R156 bit4 remains correlated (ATW status/output candidate) and bit11 remains matched to R144 heater status. Do not relabel R245 bit0 as valve. Separate physical 4WV/SV1/SV2 status may not be exposed in these 45 native words even though service PCB display and other Haier gateways expose it.
+
+Fan scaling is another audit candidate, not a confirmed bug: legacy GetFanRpm uses raw byte ×5. AU082FYCRA manufacturer specification lists motor 160–850 rpm, while some logged heating values are around 120–155 rpm. Alternative ×10/×20 would give plausible speeds but are not justified by these samples alone; board service display provides direct rpm reference. A recent query for long-term statistics of fan sensors was rejected (invalid entity option); no week-wide extrema established. Do not change scaling until independently verified.
+
+Other new source checks: public ArturHome ESP32 AU052FYCRB project https://forum.arturhome.pl/t/pompa-ciepla-haier-au052fycrb-hw-i-esp32/17015 (Nov 2026, 9600 8E1 native bus) found, but linked ZIP could not be retrieved. Bartsz dev repo and protected Elektroda attachments remain inaccessible. Chinese/Russian searches did not yield an independent exact YR-E27 register table. Chinese-authored ducted AC protocol analysis https://github.com/zangxc/HairACController/blob/main/protocol_analysis.md is another proprietary frame family (0x9C40, 8N2); not applicable as direct mapping. The old/new ATW external Modbus maps also differ.
+
+Current status: research only. Preserve existing capture and document hypotheses before deciding the next monitor design, per user instruction. No script, HA configuration, Adaptive, or controller changed.
