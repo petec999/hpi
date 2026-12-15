@@ -1,4 +1,4 @@
-"""Offline candidate for the existing adaptive-report route, not an installer."""
+"""Attended, checksum-pinned gateway-only transaction; no pump restart."""
 import ast
 import hashlib
 from pathlib import Path
@@ -91,6 +91,7 @@ import argparse
 import json
 import os
 import stat
+import signal
 import types
 
 TARGET_SHA="3581b0244887750b80130c086b17d278177f82b1fa4f969e76b22f2521ad92af"
@@ -232,7 +233,11 @@ def main():
     print(json.dumps(result,separators=(",",":")))
 
 if __name__=="__main__":
+    def interrupted(signum,frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,interrupted)
+    signal.signal(signal.SIGHUP,interrupted)
     try: main()
-    except Exception as exc:
+    except (Exception,KeyboardInterrupt) as exc:
         print(json.dumps({"state":"error","reason":type(exc).__name__+":"+str(exc)[:300]}),file=sys.stderr)
         sys.exit(1)
