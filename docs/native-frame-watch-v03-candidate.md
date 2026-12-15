@@ -21,3 +21,19 @@ CI logged codec round-trip 3600 synthetic frames: raw 1,513,526 bytes, compact 5
 ## Production gates
 
 Last read-only check in this conversation: existing main and all 15 embedded modules match baseline, runtime d4f69aa7…, same invocation, plan applied, service active, Adaptive Auto/ready, fault/pending/blocker clear, fresh native frames. No fresh local gateway checksum measured in this turn. No production changes/restart or new capture. Preserve D6/D7 evidence and original v0.2 baseline. Before any deployment: actual current gateway and main/module byte checks, exact new manifest and main generation, new plan/digest, rollback tests, authorization, no concurrent Adaptive change, verified safe natural idle/CO restore procedure, post-deployment checks. Candidate runtime and gateway hashes are CI-generated outputs, not installed hashes. Do not execute old v0.2 plan or installer for v0.3.
+
+## Release staged on HaierPi (2026-12-15)
+
+Release branch release/native-frame-watch-v03, exact source commit aeeaaa34e81e9249b130495567b0dfbff50a0854. [Release CI 49467399165](https://github.com/petec999/hpi/actions/runs/49467399165) completed success, independently compared packaged module byte-for-byte with the reproducible builder. Manifest SHA-256 72a1ef42075f3d6bdd993ce60bd60501de3d345e38a8e4ea8ada43f439f322fe.
+
+Fresh HA readback: existing main and all 15 modules match live baseline, original invocation unchanged, service active; Auto/ready/fault null/pending false/blocker null, fresh R141/R241, CO ON, CWU OFF, defrost OFF. Existing authorized adaptive-stage action succeeded, followed by independent plan/info readback. Only staged files and plan status changed; production main, gateway, service and controls unchanged.
+
+- Plan ID: 96f86851dcaa6de164023d921ef8799f
+- Digest: 98f30514742767a69cd3f819e81d6bc59d8e4bb26e53921e0511e927ead94f8c
+- Runtime approval token: APPLY:98f30514742767a6
+- Old main SHA-256: 6e71512f82646f64762bb74d055a7751327ee315f5808f5be3ae049dc09e5a67
+- Staged new main SHA-256: d41b0b3eb8dcadc15a734ec867b748e815ae5115398bf18128147aa35033eb8c
+- Plan state: staged, not applied. Gateway target 3581b0244887750b80130c086b17d278177f82b1fa4f969e76b22f2521ad92af is separate and not staged through adaptive-stage.
+- Existing maintenance stores an immutable original/candidate pair and supports adaptive-revert-stage of an applied plan; actual rollback requires its own newly approved plan and safe idle. The current stage expires after 24h; never reuse approval for a different digest or after expiry.
+
+Deployment ordering: verify actual gateway/base helper checksums and prepare a separately tested local attended gateway transaction with exact backup, read-only smoke check and independent rollback. Gateway update must retain existing authentication/command restrictions. Prefer verifying priority projection before starting the six-hour observer. Then recheck runtime staged plan, exact production hashes, no concurrent updates, safe idle/defrost/CO/CWU and restore conditions, and obtain explicit approval before applying. If natural idle unavailable, a new plan-specific attended manual CO pause helper must be prepared and tested; do not reuse the previous v0.2 helper. Stop on mismatch. After installation verify new main/runtime, unchanged other 14 modules, service invocation, Adaptive state, fresh frames, CO restore, bounded v0.3 report and eventual real recorded event. Keep existing D6/D7 files and baseline; update live baseline only from successful readback. Existing automation may still refer to the prior applied plan; distinguish new staged plan from deployed v0.2. No live gateway modification, no application, no restart, no automatic approval.
