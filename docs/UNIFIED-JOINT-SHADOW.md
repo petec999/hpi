@@ -30,3 +30,41 @@ Add --fast-packet path.json only for a verified projection from the existing aut
 ## Next research iteration
 
 Read-only same-tick fast projection through the existing authenticated gateway (bounded transport budget and replay verification), repair missing independent running-journal evidence and establish actual comfort/gain/defrost qualification. Compare synchronized native modulation and bounded reviews in the full Shadow architecture before proposing any separately approved live experiment.
+
+## v0.2 — compact transport prototype
+
+The existing authenticated Maintenance adaptive-report already reads the native
+adaptive-report and current state. `research/build_unified_fast_gateway.py`
+builds a candidate **local file only** against exact reviewed v01 and Native
+Frame Watch v03 gateway bytes. It changes no other functions, SSH command
+routes, service, polling or acquisition. Production gate: obtain exact
+installed gateway hash, ensure no pending deployment, validate the candidate
+and rollback, and obtain separate approval before any installation.
+
+The producer projects the final <=48 paired rows with explicitly whitelisted
+columns, same native session, exact coordinator/STOP tick and current report
+clock. It uses zlib+base64 with <=40 kB raw and <=9 kB encoded data, within the
+existing 24 kB report budget. A packet is transport evidence, **not** producer
+qualification. The consumer checks bounded decompression, digest, typed native
+provenance and same report time. A nonmatching/stale/unavailable input remains
+a blocker, not a reconstruction; archive and fast sources remain distinct.
+
+To make space only when the full report would exceed the limit and control
+is Auto, the existing large `adaptive.experiment.continuous` historical detail
+may be omitted and explicitly labelled `fast_budget_omissions`. All other
+sections and existing priority diagnostics are preserved. If still too big,
+retain the original report with an unavailable marker if it fits. This is a
+research compatibility tradeoff, not an installed behavior.
+
+```sh
+PYTHONPATH=. python3 research/build_unified_fast_gateway.py reviewed-gateway.py local-candidate.py
+PYTHONPATH=. python3 -m unittest discover -s tests -v
+```
+
+The two exact source hashes are defined in the builder. Both candidate variants
+were compiled and exercised against mocked existing panel GETs (same two
+GETs, same baseline report plus packet). In a retrospective transport roundtrip
+using 48 real archived rows, the original typed replay rows matched exactly;
+the time/session alignment of the test scaffold was simulated explicitly.
+It was not a live same-tick capture. Unmatched real later Maintenance was
+rejected. No live gateway changes in this iteration.
