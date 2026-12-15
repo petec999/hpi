@@ -31,3 +31,4 @@ jobs:
       - run: python3 research/native_frame_v03_codec.py
       - run: python3 research/native_frame_v03_events.py
       - run: python3 research/native_frame_v03_report.py
+      - run: python3 research/native_frame_v03_worker.py
