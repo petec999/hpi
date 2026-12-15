@@ -94,7 +94,7 @@ class TestModulation(unittest.TestCase):
         rs=wave(0)+wave(11)+wave(22)+[row(i) for i in range(33,38)]
         r=analyze(envelope(rs))
         self.assertEqual(r["latest"]["status"],"review_only")
-        self.assertEqual(r["latest"]["reason"],"recurrent_native_oscillation_at_minimum")
+        self.assertEqual(r["latest"]["reason"],"recurrent_native_pattern_unclassified_at_minimum")
         self.assertFalse(r["write_authorized"]); self.assertFalse(r["intervention_authorized"])
 
     def test_comfort_limited_technical_only(self):
