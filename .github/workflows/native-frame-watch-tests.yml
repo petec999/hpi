@@ -32,3 +32,14 @@ jobs:
       - run: python3 research/native_frame_v03_events.py
       - run: python3 research/native_frame_v03_report.py
       - run: python3 research/native_frame_v03_worker.py
+      - name: Integrated v0.3 runtime (offline)
+        run: |
+          python3 research/build_native_frame_v03.py maintenance/adaptive-updates/_hpi_adaptive_runtime.py /tmp/nfw-v03-runtime.py
+          python3 research/test_native_frame_v03_integration.py
+      - name: Pinned v0.3 gateway projection (offline)
+        run: |
+          curl -fsSL --retry 2 https://raw.githubusercontent.com/petec999/hpi/cef63f4d2d4f635c54ea7e608586e95773fbca1b/tools/haierpi-maintenance-v2.py -o /tmp/nfw-gateway-original.py
+          curl -fsSL --retry 2 https://raw.githubusercontent.com/petec999/hpi/bc9234adabd8962e3af9574315207c3fa02f3b22/tools/install-maintenance-v2-audit-report.py -o /tmp/nfw-gateway-audit.py
+          echo 'da9bb576a229c9ca0b43c71e66af56dc89b777d113ad8afa3e063cae780e6184  /tmp/nfw-gateway-original.py' | sha256sum -c
+          echo '46b659247dffcd382f0f18e4b5459b244303e26d750517d50c044784ff76342b  /tmp/nfw-gateway-audit.py' | sha256sum -c
+          python3 research/test_native_frame_v03_gateway.py /tmp/nfw-gateway-original.py /tmp/nfw-gateway-audit.py
