@@ -1,4 +1,4 @@
-# Modulation Assist Shadow v0.1
+# Modulation Assist Shadow v0.2
 
 Goal: help the native Haier inverter achieve sufficient, sustained low modulation
 rather than optimizing Hz or preventing every STOP. Detect repeated frequency
@@ -49,8 +49,9 @@ are committed. No additional device polling or transport is needed.
   at least target and TWI. This is technical, not proof of room comfort.
 * Report HOLD during native down-ramp, sustained low or supply shortage.
   After 900 seconds of continuous context, repeated completed waves at
-  minimum may be marked REVIEW_ONLY: investigate native feedback / slower
-  Curve Advisor; never demand a further unavailable FLimit reduction.
+  minimum may be marked REVIEW_ONLY: investigate the unresolved native pattern; do not assume an inefficiency
+  or use it to drive the Curve Advisor. Never suppress native protections
+  or demand a further unavailable FLimit reduction.
 * Otherwise, consider only a review already raised by the existing power
   advisor, with qualified data, confirmed comfort gate and no active ramp.
   This is review for observational modulation outcome, not a second policy.
@@ -65,3 +66,30 @@ weather and comfort with complete matched energy windows; do not infer savings
 from Hz alone. Use actual confirmed command events for evaluation of any active
 reduction, and compare follow-up shortfall and STOP. No automatic changes until
 field validation and a separate bounded change proposal.
+
+## Native feedback and oil-return hypothesis
+
+`research/native_modulation_feedback.py` is a separate offline Recorder
+interval analysis. Feed chronological blocks of raw response history mappings
+such as [{"histories":[{entity_id:[{"start":"ISO with timezone","end":"ISO with timezone","state":"..."}]}]}].
+The required entities are defined in the module. Fetch non-truncated adjacent
+windows; reject incomplete/overlapping traces, never fill holes. Recorder
+states are last-reported intervals, not a proof of native-frame freshness.
+The analysis does not infer a physical trigger: FSET band crossings and prior
+temperature states are time markers only. Later states are offline brackets
+and must not be used by a real-time predictor. Compare both absolute TWO and
+TWO minus curve, TWI, delta, cadence and low/high plateau duration. Whole-wave
+context is stricter than a local ascent with unchanged context from low-band
+entry through high-band arrival. Do not mix the counts.
+
+Haier documents low-frequency oil-recovery operations in some **other**
+product families: [split heat pump service manual, §18.10](https://www.rla-klima.at/files/RLA/Haier/Service_Manual_Haier_Split_Warmepumpe.pdf#page=120)
+and [duct service manual, §6.2.4](https://haier-ac.pl/wp-content/uploads/materialy/instrukcje/duct/instrukcja-serwisowa-duct-adh-wewnetrzne.pdf#page=212).
+The program differs among products. The exact model/firmware's oil-return
+schedule and a confirmed status flag have not been established. A recurring
+frequency wave is not proof of oil return, nor proof that it is wasteful.
+Preserve all native protective functions; no attempt to suppress, delay,
+reset, manipulate or learn around them. Do not change control on the basis
+of this observer. Compare physical event timing and actual confirmed native
+status if available, and review only comfortable/energy-qualified periods
+before concluding any benefit.
