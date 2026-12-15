@@ -1,4 +1,4 @@
-"""Read-only native modulation observer, v0.1.
+"""Read-only native modulation observer, v0.2.
 
 Input: the session-scoped, digest-validated result of provenance_export.consume_views.
 No actuator, control, configuration or HA interfaces. No change to existing guard.
@@ -171,7 +171,7 @@ def assess_latest(rows, episodes):
         recurrent = [e for e in episodes if e["high_low_high"]
                      and e["start_at"] >= latest["at"] - 1800]
         if len(recurrent) >= 2:
-            result.update(status="review_only", reason="recurrent_native_oscillation_at_minimum",
+            result.update(status="review_only", reason="recurrent_native_pattern_unclassified_at_minimum",
                           recent_completed_waves=len(recurrent))
         else:
             result["reason"] = "minimum_available_envelope"
@@ -239,8 +239,8 @@ def analyze(replay):
         for k in ("covered_s","low_adjacent_s","high_adjacent_s"):
             g[k]=round(g[k],3)
         g["median_completed_wave_low_s"]=median(g["complete_wave_low_s"]) if g["complete_wave_low_s"] else None
-    return dict(schema=1,version="0.1",diagnostic_only=True,write_authorized=False,
-        intervention_authorized=False,capture_id=replay["capture_id"],session_id=replay["session_id"],
+    return dict(schema=1,version="0.2",diagnostic_only=True,write_authorized=False,
+        intervention_authorized=False,native_protection_policy="do_not_suppress_unclassified_native_cycles",oil_return_status="unconfirmed",capture_id=replay["capture_id"],session_id=replay["session_id"],
         captured_at=replay["captured_at"],samples=len(rows),qualified_technical_rows=sum(g["samples"] for g in groups.values()),
         segments=len(segments),groups=list(groups.values()),episodes=all_episodes,
         latest=latest,thresholds=dict(low_hz=LOW_HZ,high_hz=HIGH_HZ,stable_s=STABLE_S,
