@@ -1,4 +1,4 @@
-"""Offline prototype: exact 45-word reconstruction, no device access."""
+"""Lossless compact native words and timestamps; optional cached context."""
 BANKS = {"R101":6,"R141":16,"R201":1,"R241":22}
 def flatten(banks):
     if set(banks)!=set(BANKS):
@@ -15,11 +15,19 @@ def encode(row, previous=None):
     words=flatten(row["banks"])
     base=None if previous is None else flatten(previous["banks"])
     full=base is None or row["seq"]%60==0 or row["seq"]!=previous["seq"]+1
-    payload=words if full else [[i,v] for i,v in enumerate(words) if v!=base[i]]
-    return [row["seq"],row["mono"],row["wall"],[row["stamps"][k] for k in BANKS],int(full),payload]
+    delta=[] if full else [[i,v] for i,v in enumerate(words) if v!=base[i]]
+    if len(delta)>22:
+        full=True
+    payload=words if full else delta
+    result=[row["seq"],row["mono"],row["wall"],[row["stamps"][k] for k in BANKS],int(full),payload]
+    if "context" in row:
+        result.append(dict(row["context"]))
+    return result
 
 def decode(record, previous=None):
-    seq,mono,wall,stamps,full,payload=record
+    if len(record) not in (6,7):
+        raise ValueError("record shape")
+    seq,mono,wall,stamps,full,payload=record[:6]
     if full==1:
         words=list(payload)
     elif full==0 and previous is not None and seq==previous["seq"]+1:
@@ -38,7 +46,12 @@ def decode(record, previous=None):
     for k,n in BANKS.items():
         banks[k]=words[i:i+n];i+=n
     flatten(banks)
-    return dict(seq=seq,mono=mono,wall=wall,stamps=dict(zip(BANKS,stamps)),banks=banks)
+    result=dict(seq=seq,mono=mono,wall=wall,stamps=dict(zip(BANKS,stamps)),banks=banks)
+    if len(record)==7:
+        if not isinstance(record[6],dict):
+            raise ValueError("context")
+        result["context"]=dict(record[6])
+    return result
 
 def masks(rows):
     out=[0]*45
