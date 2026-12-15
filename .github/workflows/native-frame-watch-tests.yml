@@ -28,3 +28,4 @@ jobs:
       - run: python3 research/defrost_delta_pilot.py --self-test
       - run: python3 -m py_compile research/analyze_native_d6_local.py
       - run: python3 research/scan_native_d6_all_bits.py --self-test
+      - run: python3 research/native_frame_v03_codec.py
