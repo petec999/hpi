@@ -30,3 +30,7 @@ jobs:
           echo 'da9bb576a229c9ca0b43c71e66af56dc89b777d113ad8afa3e063cae780e6184  /tmp/nfw-gateway-original.py' | sha256sum -c
           echo '46b659247dffcd382f0f18e4b5459b244303e26d750517d50c044784ff76342b  /tmp/nfw-gateway-audit.py' | sha256sum -c
           python3 research/test_native_frame_v03_gateway.py /tmp/nfw-gateway-original.py /tmp/nfw-gateway-audit.py
+      - name: Verify local gateway transaction and rollback
+        run: |
+          python3 research/test_native_frame_v03_gateway_install.py /tmp/nfw-gateway-original.py /tmp/nfw-gateway-audit.py
+          sha256sum research/install_native_frame_v03_gateway.py
