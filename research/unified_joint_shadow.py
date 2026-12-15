@@ -14,7 +14,7 @@ try:
 except ImportError:
     from modulation_assist_shadow import analyze as modulation
 
-VERSION="0.1"
+VERSION="0.2"
 FAST=65
 SLOW=600
 DEFROST_SETTLE=900
@@ -77,6 +77,18 @@ def evaluate(replay, external, maintenance, now, fast_packet=None):
     mr=archive_modulation
     # A slow MQTT archive may describe a different tick than the actual native
     # coordinator. The fast packet comes from the existing full RAM history.
+    wire=mapping(maintenance).get("native_fast_packet")
+    if fast_packet is None and isinstance(wire,Mapping) and wire.get("available") is True:
+        try:
+            try: from .unified_fast_transport import decode_transport
+            except ImportError: from unified_fast_transport import decode_transport
+            fast_packet=decode_transport(wire)
+            # Same authenticated report, not a separately supplied timestamp.
+            if not near(fast_packet.get("captured_at"),mapping(maintenance).get("at"),.001):
+                raise ValueError("fast_transport_read_mismatch")
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError,ImportError):
+            block("fast_transport_unconfirmed")
+            fast_packet=None
     if fast_packet is not None:
         try:
             try: from .unified_fast_packet import consume_fast_packet
