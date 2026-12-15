@@ -8,7 +8,7 @@ Status: prepared, integrated and CI-verified on the research branch; **not deplo
 - [CI run 49466393233](https://github.com/petec999/hpi/actions/runs/49466393233), job 152275777546: completed success, all existing tests plus integrated runtime and pinned gateway projection passed.
 - Runtime input SHA-256: `d4f69aa7da4c8cc1cee079edc79627f236f288db38f911a9b13d4199dd2b5251`; output generated in CI: `65a3c12b60a1aeb0bacfb1abd6abbcb4fb92e1d86bff157865cc85d8e0b29168`. Builder: research/build_native_frame_v03.py.
 - Gateway input SHA-256: `d94c50d936de2e091f312e88a5faf99a8afa33e18609dec9ef07ecc8035d98c2` reconstructed in CI using pinned original and Unified Audit patch; candidate output SHA-256 `3581b0244887750b80130c086b17d278177f82b1fa4f969e76b22f2521ad92af`. Builder: research/build_native_frame_v03_gateway.py.
-- Additional Python 3.8 compatibility job added at commit `05b228e911c571bc6bcf099a417c7ee76e4cb5c7`; result not yet verified when recording this entry. No runtime source changed in that workflow-only commit.
+- Additional Python 3.8 compatibility job added at commit `05b228e911c571bc6bcf099a417c7ee76e4cb5c7`; [CI run 49466591296](https://github.com/petec999/hpi/actions/runs/49466591296): both offline and Python 3.8 jobs completed success, including embedded worker/adapter tests. No runtime source changed in that workflow-only commit.
 
 ## Architecture and tests
 
