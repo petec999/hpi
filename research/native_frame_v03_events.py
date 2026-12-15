@@ -13,31 +13,60 @@ class Events:
         self.used=0
         self.state="running"
         self.completed=0
+        self.incomplete=0
+        self.gaps=0
+        self.duplicates=0
 
     def feed(self,row):
         if self.state!="running":
             return None
+        if not row.get("valid",True):
+            self.discontinuity()
+            return None
         flatten(row["banks"])
         old=self.previous
+        if old:
+            bad=(row["seq"]!=old["seq"]+1 or
+                 not 0<row["mono"]-old["mono"]<=2.5 or
+                 any(row["stamps"][k]<old["stamps"][k] or
+                     row["stamps"][k]-old["stamps"][k]>2.5 or
+                     (row["stamps"][k]==old["stamps"][k] and
+                      row["banks"][k]!=old["banks"][k]) for k in BANKS))
+            if bad:
+                self.discontinuity()
+                old=None
+            elif row["stamps"]==old["stamps"]:
+                # Preserve producer sequence continuity but do not claim a new native sample.
+                self.duplicates+=1
+                self.previous=row
+                return None
         self.previous=row
-        if old and (row["seq"]!=old["seq"]+1 or not 0<row["mono"]-old["mono"]<=2.5):
-            self.active=None
-            self.ring.clear()
-            old=None
+        while self.ring and row["mono"]-self.ring[0]["mono"]>300:
+            self.ring.popleft()
         self.ring.append(row)
         on=bool(row["banks"]["R141"][0]&8192)
         was=bool(old and old["banks"]["R141"][0]&8192)
         if old and on and not was and self.active is None:
-            self.active={"rows":list(self.ring),"on":row["stamps"]["R141"],"off":None}
+            self.active={"rows":list(self.ring),"on":row["stamps"]["R141"],
+                         "on_wall":row["wall"]-(row["mono"]-row["stamps"]["R141"]),
+                         "off":None}
             return None
         a=self.active
         if a is None:
             return None
         a["rows"].append(row)
+        if on and not was and a["off"] is not None:
+            # Do not silently merge two distinct defrost cycles.
+            self.incomplete+=1
+            self.active={"rows":list(self.ring),"on":row["stamps"]["R141"],
+                         "on_wall":row["wall"]-(row["mono"]-row["stamps"]["R141"]),
+                         "off":None}
+            return None
         if was and not on and a["off"] is None:
             a["off"]=row["stamps"]["R141"]
-        if row["mono"]-a["on"]>1800:
+        if row["mono"]-a["on"]>1800 or len(a["rows"])>2200:
             self.active=None
+            self.incomplete+=1
             return None
         if a["off"] is None or row["mono"]<a["off"]+90:
             return None
@@ -55,9 +84,18 @@ class Events:
         self.reports.append(report)
         return payload
 
+    def discontinuity(self):
+        if self.active is not None:
+            self.incomplete+=1
+        self.active=None
+        self.previous=None
+        self.ring.clear()
+        self.gaps+=1
+
     def summary(self):
         return {"schema":3,"diagnostic_only":True,"state":self.state,
                 "completed":self.completed,"bytes":self.used,
+                "incomplete":self.incomplete,"gaps":self.gaps,"duplicates":self.duplicates,
                 "latest":self.reports[-1] if self.reports else None}
 
 def summarize(a):
@@ -77,7 +115,10 @@ def summarize(a):
                 for i,(u,v) in enumerate(zip(x["banks"][k],y["banks"][k])):
                     masks[p][offset+i]|=u^v
             offset+=n
-    return {"bits":720,"duration_s":off-on,"bank_gaps":gaps,
+    # Exact first-bank coverage is assessed separately from producer clock.
+    pre_covered=all(rows[0]["stamps"][k]<=on-120 for k in BANKS)
+    return {"bits":720,"duration_s":round(off-on,3),"bank_gaps":gaps,
+            "on_wall":a.get("on_wall"),"pre_covered":pre_covered,
             "samples":len(rows),"masks":{k:"".join("%04x"%v for v in m) for k,m in masks.items()},
             "pre_changed":sum(bin(v).count("1") for v in masks["pre"])}
 
