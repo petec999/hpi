@@ -7,9 +7,9 @@ def report(engine):
     s=engine.summary()
     latest=s["latest"]
     return {"schema":3,"diagnostic_only":True,"write_authorized":False,
-            "state":s["state"],"completed":s["completed"],"bytes":s["bytes"],
+            "state":s["state"],"completed":s["completed"],"bytes":s.get("written_bytes",s.get("bytes",0)),
             "latest":None if latest is None else {
-                k:latest[k] for k in ("bits","duration_s","bank_gaps","samples","pre_changed")
+                k:latest[k] for k in ("bits","duration_s","bank_gaps","samples","pre_changed","on_wall","pre_covered")
             }}
 
 def bit_report(engine):
