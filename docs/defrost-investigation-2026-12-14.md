@@ -1070,3 +1070,27 @@ Recorder 16:00–17:10 CET, 14 separate closed 5-min queries, allow_truncation=f
 |17:10|1.689|5.320|6.169|-0.849|4.480|3.631|0.240|40/40|
 
 Long idle extends previous observation: TAO bias peaks at +1.528 K in window ending 16:40 (~42.5 min after stop), rather than stabilizing at the earlier +0.800 K. At 16:40 independent temperature 6.622 C and TDEF 6.840 C, whereas TAO 8.150 C. Ordinary off-state relaxation/weather dependence, not post-defrost warm-up. Fourth warm-coil restart: bias +1.430 K in last fully idle window (16:55) to -0.849 K at 17:10 (~11 min after start), change -2.279 K; independent temperature -0.271 K, TAO -2.550 K. Constant reported 40/40 in both follow-up windows: independent approach rises 4.308→4.480 K while native falls 4.641→3.631 K, due to bias transition. Thus even same reported frequency can exhibit divergent approaches during startup; no independent label validation, causal mechanism or threshold retuning. No production, queue, actuator, baseline, threshold or schedule changes, no extra RS485 reads.
+
+
+## 2026-12-16 18:55 CET — TAO / modulation after restart
+
+Read-only HA plan/info/report and entity readback 18:54–18:55 CET: applied expected plan and digest, expected main/runtime SHA, 14 other embedded modules identical to pinned historical baseline; current baseline blob is still the identical historical v0.2 baseline (e114ddcc…), ledger still historical v0.2. Service active, invocation unchanged since v0.3 install, queue off/current=0, CO on, CWU/defrost off, indicated FACT/FSET 40/40, Auto/ready, no fault/pending/blocker, fresh R141/R241, unified audit available. Both reports show same v0.3 session, complete/source_stale, accepted=0, written_bytes=257, source_fresh=false, zero invalid/gaps/duplicates/dropped/adapter_errors/completed/incomplete. No full frame available from v0.3; nested latest=null, events=0, not evidence that real defrost never occurred. No mask/precoverage evidence. This is a prematurely stopped recorder, not a successful six-hour trial. RSS 68694016 B (65.51 MiB), threads 6 (7 in preceding read), CRC=0, short_frames=0, write failures/timeouts=0, extrapolated 21534306 B/day (~29.8% below historical base), uptime 27658 s. Recorder inactive; cannot infer active capture cost. No new recorder fault.
+
+Recorder 17:00–18:00 CET, 12 consecutive closed 5-min windows plus 18:00–18:10 follow-up; seven ten-minute queries, allow_truncation=false, all eight entity series 300 s valid coverage per window. CO on, CWU and defrost off and indicated compressor running throughout 70 min. Min TDEF +0.6 C across main and follow-up, so neither frozen pilot rule eligible: no hits/early/misses/false alarms assessable, no defrost or defrost recovery. No new thresholds or training. First two windows ending 17:05 and 17:10 already tabulated in previous entry and not repeated here. Trend (last minus first TDEF)/5 min. The preceding start at 16:58:41 makes initial windows startup; reported hysteresis rejection target_changed 29→30 C at 17:22:18, therefore later modulation cannot be interpreted as a constant-setting controlled experiment. Full historical setpoint/service audit and independent FACT/FSET identification not performed.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF trend K/min | FACT Hz | FSET Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|17:15|1.987|5.170|6.100|-0.930|4.113|3.183|-0.060|38.928|38.962|
+|17:20|2.001|5.030|6.011|-0.981|4.010|3.029|0.040|33.109|33.161|
+|17:25|2.329|5.040|5.912|-0.872|3.582|2.711|0.060|28.193|28.206|
+|17:30|2.353|5.000|5.890|-0.890|3.536|2.646|0.020|28.000|28.000|
+|17:35|2.319|5.130|5.835|-0.705|3.517|2.811|-0.020|28.000|28.000|
+|17:40|2.281|4.940|5.790|-0.850|3.509|2.659|0.000|28.409|28.410|
+|17:45|1.905|4.960|5.758|-0.798|3.853|3.055|-0.100|35.488|35.358|
+|17:50|1.898|4.750|5.689|-0.939|3.791|2.852|0.080|31.631|31.648|
+|17:55|2.281|4.820|5.630|-0.810|3.349|2.539|0.020|26.995|27.023|
+|18:00|1.939|4.840|5.602|-0.762|3.663|2.901|-0.120|35.051|35.034|
+|18:05|2.399|4.760|5.588|-0.828|3.189|2.361|0.080|26.342|26.365|
+|18:10|1.746|4.700|5.560|-0.859|3.814|2.954|0.020|35.407|35.527|
+
+Across ten main windows ending 17:15–18:00, bias ranged -0.981 to -0.705 K (mean -0.854 K), despite reported FACT means 26.995–38.928 Hz. At the two exact 28/28-Hz windows ending 17:30 and 17:35, bias -0.890 and -0.705 K; independent approaches 3.536 and 3.517 K, native 2.646 and 2.811 K. This supports an approximately negative running-state offset after startup in this interval, not a universal fixed correction. Exploratory Pearson r across these ten windows, FACT mean vs outside−TDEF 0.871, TAO−TDEF 0.927, bias -0.243; descriptive only, autocorrelation, setting-change confounding and unverified labels. No claim of independent frequency effect. No production, queue, actuator, baseline, threshold or schedule changes, no extra RS485 reads.
