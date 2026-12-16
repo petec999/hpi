@@ -884,3 +884,31 @@ HA Recorder 09:00–10:10 CET, seven 10-minute queries with allow_truncation=fal
 TAO bias changed sign without any defrost: -0.791 K in the last fully running window, +0.503 K by 09:40, +1.571 K by 10:05. Independent temperature changed only +0.108 K between 09:30 and 10:05 window means, while TAO rose 2.47 K. Idle/airflow-related local thermal effects are a plausible confounder in addition to post-defrost warming; not a causal demonstration or justification for a fixed offset. Frozen thresholds unchanged.
 
 Readback 10:55:30 CET: plan b69437f0c456f90eb5e327da8b4c1159 remains staged, digest matches, HA queue ON/current=1, CO ON, CWU/defrost OFF, 40/40 Hz. Service active, v0.2 main/invocation and all 15 embedded module hashes match pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db, Auto/ready, fault/pending/blocker clear, R141/R241 age 0.2/0.1 s, unified_audit present. Top-level NFW schema 3 unavailable/no_v03_summary; v0.2 nested summary 18264 accepted, 16700424 written bytes, failed (historical quota). v0.3 not installed or recording. No new raw frames. Diagnostics retained 24h series last RSS 83775488 B vs old baseline 68861952 B (not an instantaneous OS measurement), 8 threads vs 7; 24h RSS growth 905216 B, write rate 22612603 B/day vs baseline 30658799; warnings empty, no new independent CRC/short-frame read. Do not attribute historical RAM increase to v0.3. No production, queue, controls, baseline or schedule changes.
+
+
+## 2026-12-16 11:54 CET — v0.3 deployment verified; trial terminated prematurely with zero accepted frames
+
+Read-only HA maintenance plan/info/report and entity template: plan b69437f0c456f90eb5e327da8b4c1159, digest matches approved immutable payload, queued 11:14:06.720, started 11:14:09.236, applied 11:16:53.436 CET. Actual main SHA-256 d41b0b3eb8dcadc15a734ec867b748e815ae5115398bf18128147aa35033eb8c, runtime 65a3c12b60a1aeb0bacfb1abd6abbcb4fb92e1d86bff157865cc85d8e0b29168; all other 14 module hashes match pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db and current baseline blob e114ddccf3c85b6bf2cecd0555e258d0a61bcf70. Current ledger still describes v0.2 (historical), not the newly observed v0.3 production. New invocation bdb12ace7fa048fc82ddf688d61d79d1, service active. At 11:54:17 queue OFF/current=0, CO ON, CWU/defrost OFF, both channels 0 Hz; Auto/ready, no fault/pending/blocker, Unified Audit available. R141/R241 age 0.1/0.3 s then 0.1/0 s, fresh. No new gateway file checksum. Recorder independently shows natural stop FACT 11:12:23.260 and FSET 11:12:24.293, then maintenance-related unavailable interval and CO OFF at 11:14:11.079, CO restored ON at 11:15:43.291; no inference of continuous availability during restart.
+
+Top-level native_frame_watch on both reports (11:54:26.230 and 11:54:37.952 CET) identical: schema 3, available true, diagnostic_only true, write_authorized false, session 448034d81c7c4e1c800bad2816c3c961, state complete, stop_reason source_stale, source_fresh false, accepted/dropped/invalid/duplicates/gaps/adapter_errors/completed/incomplete/queue_high_water all 0, written_bytes 257, active_window false. This is terminal early stop, NOT normal trial_duration and NOT evidence of successful capture. Cannot demonstrate running counter growth or any captured defrost, latest/pre_covered/bank_gaps/five phase masks absent; bounded response contains no full raw frames. Native telemetry is fresh now despite terminal recorder source_fresh false; startup timing is a hypothesis, actual trigger time and mechanism unverified. No rearm or restart. Storage diagnostic second report RSS 61661184 B (~58.8 MiB vs baseline 65.67), 7 threads vs 7, serial CRC/short_frames/write_failures/write_timeouts 0, reconnects 2, valid 27064; write_bytes 643072 over 2423 s (~22930838 B/day extrapolation, short uptime, not six-hour workload). RAM-only stability history reset by restart. Deployment verified; recorder function failed verification. Historical v0.2 baseline preserved, not overwritten with candidate or incomplete functional status.
+
+HA Recorder 10:00–11:10 CET seven ten-minute queries allow_truncation=false, 100% time coverage for all eight required entities. Main 12 windows and two closed follow-ups; CO ON, CWU/defrost OFF throughout. Natural start FACT 10:23:13.929, FSET 10:23:17.023; warm coil throughout (minimum 1.8 C). No eligible cold-running window, no event or evaluable hit/miss/false alarm, thresholds unchanged. Channel labels retained. Endpoints 10:05/10:10 overlap earlier follow-up, do not double count.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF endpoint trend K/min | FACT/FSET mean Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|10:05|8.120|9.430|7.859|1.571|-0.261|1.310|-0.04|0/0|
+|10:10|8.025|9.340|7.900|1.440|-0.125|1.315|0|0/0|
+|10:15|8.028|9.350|7.900|1.450|-0.128|1.322|0.02|0/0|
+|10:20|8.050|9.350|7.900|1.450|-0.150|1.300|0|0/0|
+|10:25|7.276|9.310|7.920|1.390|0.644|2.034|-0.88|14.143/12.622|
+|10:30|3.397|8.112|7.971|0.141|4.574|4.715|-0.34|40/40|
+|10:35|3.636|7.260|7.961|-0.701|4.325|3.624|0.38|39.893/39.910|
+|10:40|4.013|7.200|7.921|-0.721|3.908|3.187|0.12|33.506/33.505|
+|10:45|4.965|7.240|7.944|-0.704|2.979|2.275|-0.16|24.319/24.288|
+|10:50|3.880|7.280|7.969|-0.689|4.089|3.400|0.22|34.204/34.339|
+|10:55|4.517|7.350|8.018|-0.668|3.501|2.833|-0.20|30.035/29.983|
+|11:00|4.460|7.370|8.090|-0.720|3.630|2.910|0.32|28.749/28.889|
+|11:05|4.487|7.450|8.125|-0.675|3.638|2.963|-0.28|34.031/33.985|
+|11:10|4.729|7.430|8.129|-0.699|3.400|2.701|0.20|24.555/24.636|
+
+Bias returned from +1.45 K during idle to -0.70 K after about 12 min from natural startup, independent outside change only 0.061 K between 10:20 and 10:35 means. Supports state-dependent bias without defrost; airflow causal mechanism unproven. No production, code, actuator, queue, permissions, baseline, threshold or schedule changes in this audit.
