@@ -1142,3 +1142,29 @@ Recorder 19:00–20:10 CET, seven ten-minute queries allow_truncation=false (max
 |20:10|2.585|4.850|5.610|-0.760|3.025|2.265|-0.220|39.828|39.835|
 
 * Partial coverage, not imputed. Eleven complete main windows: TAO bias -0.872 to -0.546 K, mean -0.699 K. Descriptive Pearson r of reported FACT vs independent approach 0.279, native approach 0.381, bias 0.280. The running negative bias persists; two windows at exactly 40 Hz ending 19:25 and 19:40 show independent approach 2.912 and 2.928 K, native approach 2.301 and 2.331 K; no unique frequency-only correction. Small autocorrelated sample, not causal, not a threshold validation. No threshold retuning, production, queue, actuator, baseline or schedule changes, no extra RS485 reads.
+
+
+## 2026-12-16 21:55 CET — final v0.3 trial verdict, stop-related TAO bias
+
+Read-only HA plan/info/report and entity template at 21:54 CET, confirmed report/info at 21:55:35 CET. Expected plan applied, digest matches, finished 11:16:53 CET; live main d41b0b3e… and runtime 65a3c12b… match approved candidate, machine comparison against pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db shows only runtime changed among all 15 embedded modules. Current baseline blob e114ddccf3c85b6bf2cecd0555e258d0a61bcf70 equals pinned v0.2, ledger blob 1b1ea2af8d3708c94fe129297b0e198f6bec4f0f remains historical v0.2. Neither changed. Service active, invocation bdb12ace7fa048fc82ddf688d61d79d1 distinct from pre-install, queue off/current=0, CO on, CWU and defrost off, FACT/FSET 40/40 at first readback; Auto/ready, fault/pending/blocker clear, fresh R141/R241 (0.2/0.1 s), unified audit available.
+
+Final verdict: deployment verified; six-hour recording trial FAILED. Two reports separated by >60 s show same session 448034d81c7c4e1c800bad2816c3c961, primary available/schema 3/diagnostic-only/no writes, complete/source_stale, source_fresh=false, accepted/dropped/invalid/duplicates/gaps/adapter_errors/completed/incomplete=0, written_bytes=257. Nested detail events=0, latest=null, last frame timestamps null. No full frame captured, no event or five-mask/pre_covered/bank_gaps evidence; zero error counters are not evidence of healthy recording with zero samples. Not trial_duration nor size limit. Fresh ordinary telemetry does not establish freshness of the capture adapter source. No cause established by these reads. No restart/retry. RSS 70795264 B (67.52 MiB, +1933312 B / 2.81% versus historical baseline), HWM 74833920 B, 7 threads, CRC/short_frames/write_failures/write_timeouts=0, reconnects=2, extrapolated writes 22071878 B/day (28.0% below base), uptime 38481 s. RSS continued increasing since earlier checks, not proof of leak; inactive capture means active recording overhead unverified. Successful shell calls include persistent SSH non-PQ warning.
+
+Recorder 20:00–21:10 CET: fourteen five-minute queries, allow_truncation=false; 12 main and two following complete windows, all 8 entities valid for 300 s per window. CO on, CWU/defrost off throughout. Indicated FACT positive for 2525.822 s in main hour, then zero from 20:42:05.822 CET (stop), 1074.178 s observed idle to 21:00; still idle through 21:10. Full preceding running duration and stop cause not established; adaptive context changed at approximately 20:40:34 per report, so do not treat as controlled constant-settings test. TDEF min +1.4 C; no cold-running eligible windows, no observed defrost or defrost recovery, no threshold flags or evaluable hits/early/misses/false alarms, no flagged censored outcomes. No retuning. FACT/FSET labels independently unverified. First two main rows already recorded in previous entry and not repeated; used in descriptive statistics. Trend = (last minus first valid TDEF)/5 min.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF trend K/min | FACT/FSET Hz | Context |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+|20:15|2.770|4.830|5.600|-0.770|2.830|2.060|0.240|25.409/25.543|run|
+|20:20|2.548|4.730|5.562|-0.832|3.014|2.182|-0.280|38.806/38.779|run|
+|20:25|2.010|4.660|5.464|-0.804|3.454|2.650|0.180|35.437/35.571|run|
+|20:30|3.214|5.040|5.501|-0.461|2.287|1.826|0.220|28.580/28.542|run|
+|20:35|3.034|5.350|5.719|-0.369|2.686|2.316|-0.240|39.139/39.180|run|
+|20:40|3.415|5.480|5.886|-0.406|2.472|2.065|0.300|25.037/25.150|run|
+|20:45|4.707|5.870|6.093|-0.223|1.385|1.162|0.420|15.553/15.635|transition|
+|20:50|6.754|6.940|6.240|0.699|-0.514|0.185|0.120|0/0|idle|
+|20:55|7.169|7.910|6.379|1.530|-0.790|0.741|0.060|0/0|idle|
+|21:00|7.277|8.350|6.468|1.882|-0.809|1.073|0.000|0/0|idle|
+|21:05|7.271|8.620|6.567|2.053|-0.705|1.349|0.060|0/0|idle|
+|21:10|7.356|8.780|6.600|2.180|-0.756|1.424|-0.020|0/0|idle|
+
+Eight fully running windows: mean TAO bias -0.637 K, range -0.832 to -0.369 K; descriptive Pearson r of indicated FACT versus independent approach 0.534, native approach 0.600, bias -0.243 (small autocorrelated sample). Bias rises from -0.406 K in the last fully running window ending 20:40 to +2.180 K in the idle window ending 21:10 (~25 min after stop at window midpoint), difference +2.586 K, independent temperature increases 0.714 K across those windows. Further evidence against static TAO correction, not proof of mechanism. Keep running/idle/transition distinct and collect future cold-running evidence rather than fit thresholds to warm windows. No production, control, queue, threshold, baseline, ledger, or schedule changes, no extra RS485 reads.
