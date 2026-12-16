@@ -940,3 +940,29 @@ HA Recorder 11:00–12:10 CET, 7 ten-minute queries allow_truncation=false (max 
 |12:10|7.659|9.290|8.290|1.000|0.631|1.631|0.02|0/0|
 
 Idle bias again increases from -0.699 K before stop to +1.240 K at 12:00, independent temperature +0.131 K; maintenance complicates this replication. No tuning. Channel labels retained. Resource check 12:55:54: RSS 63037440 B (~60.12 MiB) vs baseline 68861952 B; 8 threads vs 7; CRC/short_frames/write_failures/write_timeouts 0; lifetime write extrapolation 18043665 B/day vs 30658799, not a recorder workload comparison. No changes to HA/Pi, code, controls, queue, permissions, thresholds, baseline or schedule.
+
+
+## 2026-12-16 13:55 CET — independent warm-coil restart replication
+
+HA read-only plan/info/report and entity template: applied plan and digest unchanged; v0.3 main/runtime exact expected SHA-256, 14 other module hashes match pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db (current and pinned baseline blob e114ddccf3c85b6bf2cecd0555e258d0a61bcf70); ledger still v0.2 historical. Invocation unchanged bdb12ace7fa048fc82ddf688d61d79d1, service active. At 13:54:12 queue OFF/current=0, CO ON, CWU and defrost OFF, FACT/FSET 0/0. At 13:55:15 Auto/ready, fault/pending/blocker clear, R141/R241 age 0.1/0s, unified_audit available. Two reports separated by ~54s confirm unchanged terminal NFW v0.3 session 448034d81c7c4e1c800bad2816c3c961, diagnostic only, complete/source_stale, source_fresh=false, accepted/completed/incomplete/dropped/invalid/duplicates/gaps/adapter_errors=0, written_bytes=257; no full frames, no latest or masks. Not a successful six-hour capture. RSS 64520192 B (61.53 MiB) vs baseline 68861952 B; 6 threads vs 7; CRC/short_frames/write_failures/write_timeouts 0; reconnects 2; 21906481 B/day extrapolated vs baseline 30658799, not representative of active recorder workload.
+
+Recorder 12:00–13:10 CET seven ten-minute queries allow_truncation=false (max returned segments per entity/query 382); 100% time coverage all eight required entities. Twelve complete main windows plus two closed follow-ups. CO ON, CWU/defrost OFF throughout; natural start FACT 12:17:05.053, FSET 12:17:07.118, FACT observed running 2574.947 s in main hour (42 min 54.947 s), FSET 2572.882 s. Continuous running through 13:10. No cold-running eligible window (minimum instantaneous TDEF +1.0 C); no evaluable threshold hits, misses or false alarms; no defrost or defrost recovery. Startup mixed window excluded from stable-heating interpretation. 12:05 and 12:10 overlap earlier follow-up, not double counted.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF trend K/min | FACT/FSET Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|12:05|7.673|9.300|8.270|1.030|0.597|1.627|-0.02|0/0|
+|12:10|7.659|9.290|8.290|1.000|0.631|1.631|0.02|0/0|
+|12:15|7.625|9.250|8.365|0.885|0.740|1.625|-0.04|0/0|
+|12:20|6.165|9.260|8.400|0.860|2.235|3.095|-0.64|23.326/21.924|
+|12:25|2.885|8.051|8.390|-0.339|5.505|5.166|-0.30|40/40|
+|12:30|3.735|7.550|8.390|-0.840|4.655|3.815|0.20|39.376/39.428|
+|12:35|4.356|7.560|8.400|-0.840|4.044|3.205|0.04|27.270/27.287|
+|12:40|3.885|7.650|8.400|-0.750|4.515|3.765|0.10|35.682/35.816|
+|12:45|4.459|7.720|8.420|-0.700|3.961|3.261|-0.20|29.685/29.643|
+|12:50|4.154|7.610|8.410|-0.800|4.256|3.456|0.28|29.827/29.958|
+|12:55|4.258|7.710|8.410|-0.700|4.152|3.452|-0.22|33.034/32.969|
+|13:00|4.563|7.680|8.410|-0.730|3.847|3.117|0.26|25.158/25.290|
+|13:05|3.943|7.670|8.400|-0.730|4.457|3.727|-0.16|36.541/36.557|
+|13:10|4.848|7.650|8.400|-0.750|3.552|2.802|-0.10|25.168/25.172|
+
+Independent sensor nearly steady (12:15 to 12:30 means +0.025 K), whereas TAO bias changes +0.885 to -0.840 K within about 13 minutes after startup, a second warm-coil natural-start replication after 10:23. During subsequent running bias stays -0.70 to -0.84 K despite mean frequency channels 25–39 Hz; approach varies with modulation, no independent frequency-causality or label verification. Supports operating-state-dependent TAO offset, not proof of cause or frost. No forecast flags or censored flagged outcomes; thresholds frozen at independent >=6.5 K, native >=5.5 K under cold-running qualification. No production, queue, actuator, baseline, threshold or schedule changes. Prior terminal recorder failure unchanged.
