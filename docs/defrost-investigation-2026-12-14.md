@@ -912,3 +912,31 @@ HA Recorder 10:00–11:10 CET seven ten-minute queries allow_truncation=false, 1
 |11:10|4.729|7.430|8.129|-0.699|3.400|2.701|0.20|24.555/24.636|
 
 Bias returned from +1.45 K during idle to -0.70 K after about 12 min from natural startup, independent outside change only 0.061 K between 10:20 and 10:35 means. Supports state-dependent bias without defrost; airflow causal mechanism unproven. No production, code, actuator, queue, permissions, baseline, threshold or schedule changes in this audit.
+
+
+## 2026-12-16 12:55 CET — v0.3 early-stop code path and maintenance gap
+
+Plan b69437f0c456f90eb5e327da8b4c1159. Read-only HA plan/info/report and entity template: applied unchanged; exact v0.3 main and runtime and all other 14 module hashes independently compared with pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db (current and pinned baseline blob both e114ddccf3c85b6bf2cecd0555e258d0a61bcf70). Ledger remains historical v0.2. Invocation unchanged bdb12ace7fa048fc82ddf688d61d79d1, service active; queue OFF/current=0, CO ON, CWU/defrost OFF, FACT/FSET 40/40 at 12:54:41.937. At 12:55:54.447 Auto/ready, fault/pending/blocker clear, R141/R241 age 0.2/0.1s, unified_audit available. Top-level and nested NFW summaries agree with previous terminal session 448034d81c7c4e1c800bad2816c3c961: state complete, source_stale, accepted/invalid/dropped/duplicates/gaps/adapter_errors/completed/incomplete/queue_high_water=0, written_bytes=257. Newly observed nested counters adapter_skipped/throttled/queue_rows/ring_rows=0, last_frame_mono/wall/age=null, latest=null, worker_cpu_s=0.11775. No raw frames or event masks; not a successful 6h trial.
+
+Read-only source review of the exact release aeeaaa34e81e9249b130495567b0dfbff50a0854: [integrated worker](https://github.com/petec999/hpi/blob/aeeaaa34e81e9249b130495567b0dfbff50a0854/research/native_frame_v03_integrated.py) initializes started=last_good=time.monotonic() before constructing Worker, stops with source_stale when now-last_good>90, and only refreshes last_good after accepting a row. There is no separate wait-for-first-valid-source phase. [Adapter](https://github.com/petec999/hpi/blob/aeeaaa34e81e9249b130495567b0dfbff50a0854/research/native_frame_adapter.py) starts once from the ordinary Adaptive tick; offers depend on cached Runtime.note path and running state. [Inherited producer](https://github.com/petec999/hpi/blob/aeeaaa34e81e9249b130495567b0dfbff50a0854/research/native_frame_watch.py) normally submits even invalid bank rows (valid=false); invalid and queue/adapter counters all zero and no last frame favor absence of processed offers over a sustained stream rejected as stale. Exact worker start, actual hook behavior and trigger time remain unobserved, so not proof of cause. At 12:55:54 report uptime 6100s implies process start about 11:14:14.447; HA FACT first available again 11:15:43.627, about 89.2s later (not a native-cache timestamp). This is close to the 90s source watchdog and supports startup race as a hypothesis. Proposed offline test only: startup with no cached frames followed by delayed valid bank offers, distinguish first-source waiting from loss after acquisition; retain bounded startup timeout, existing one-shot and resource guards. No patch/rearm/restart authorized here.
+
+HA Recorder 11:00–12:10 CET, 7 ten-minute queries allow_truncation=false (max returned segments per entity/query 370), twelve main windows plus two closed follow-ups. Two maintenance windows deliberately excluded: 11:10–11:15 TDEF coverage 243.852s/300, FACT 243.853s, TAO 270.285s; 11:15–11:20 TDEF 256.375s, FACT 256.373s, TAO 239.714s. FACT/defrost unavailable ~99.8s from 11:14:03.85 to 11:15:43.63; no fill. Remaining 12 of 14 windows have >=99.93% coverage for all eight channels (11:50–11:55 TAO 299.817s); 10 of 12 main windows outside maintenance. TDEF min observed 3.3 C, no cold-running eligible windows, no evaluable threshold outcomes. No defrost observed where available, unknown within maintenance gap. Natural stop 11:12:23.260 FACT / 11:12:24.292 FSET, idle through 12:10 outside gap; start after 12:10 not covered by this analysis. CO/CWU context unchanged outside maintenance. 11:05 and 11:10 repeat earlier follow-up, not double counted.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF trend K/min | FACT/FSET Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|11:05|4.487|7.450|8.125|-0.675|3.638|2.963|-0.28|34.031/33.985|
+|11:10|4.729|7.430|8.129|-0.699|3.400|2.701|0.20|24.555/24.636|
+|11:15|excluded|excluded|excluded|—|—|—|—|—|
+|11:20|excluded|excluded|excluded|—|—|—|—|—|
+|11:25|7.853|8.979|8.200|0.779|0.347|1.126|0.02|0/0|
+|11:30|7.947|9.300|8.210|1.090|0.263|1.353|0|0/0|
+|11:35|7.838|9.220|8.212|1.008|0.374|1.382|-0.02|0/0|
+|11:40|7.844|9.360|8.259|1.101|0.415|1.516|0|0/0|
+|11:45|7.810|9.340|8.200|1.140|0.390|1.530|0|0/0|
+|11:50|7.744|9.340|8.229|1.111|0.485|1.596|-0.02|0/0|
+|11:55|7.733|9.430|8.229|1.201|0.496|1.697|0|0/0|
+|12:00|7.779|9.500|8.260|1.240|0.481|1.721|0|0/0|
+|12:05|7.673|9.300|8.270|1.030|0.597|1.627|-0.02|0/0|
+|12:10|7.659|9.290|8.290|1.000|0.631|1.631|0.02|0/0|
+
+Idle bias again increases from -0.699 K before stop to +1.240 K at 12:00, independent temperature +0.131 K; maintenance complicates this replication. No tuning. Channel labels retained. Resource check 12:55:54: RSS 63037440 B (~60.12 MiB) vs baseline 68861952 B; 8 threads vs 7; CRC/short_frames/write_failures/write_timeouts 0; lifetime write extrapolation 18043665 B/day vs 30658799, not a recorder workload comparison. No changes to HA/Pi, code, controls, queue, permissions, thresholds, baseline or schedule.
