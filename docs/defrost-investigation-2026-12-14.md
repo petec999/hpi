@@ -859,3 +859,28 @@ The 15 December plan 96f86851 expired after 24 hours. HA maintenance staged the 
 HA Recorder shows both compressor channels at zero from 09:30:59 to 10:23:13 CET. The operator-approved HA queue started at 10:25:06 CET, after heating resumed. From 08:30 to 10:27 CET, CO stayed on, CWU and defrost stayed off. At 10:27 the queue had one active run, the plan was still `staged` and both channels read 40 Hz. Service active, invocation unchanged, main and all 15 embedded modules matched the v0.2 baseline. Adaptive was ready in Auto with no fault, pending command or activation blocker. R141/R241 were fresh.
 
 The gateway returned the top-level `native_frame_watch` schema 3 field with `available=false` and `no_v03_summary`. Unified Audit was available. This confirms the new report format. The gateway file hash was not measured again. The nested v0.2 summary remained at 18,264 accepted frames and 16,700,424 bytes after quota exhaustion. The v0.3 trial had not started. Verify the service invocation, the installed module and increasing counters in one new session before reporting capture. Keep D6/D7 and the verified deployment baseline intact.
+
+## 2026-12-16 10:55 CET — warm-coil negative control and idle TAO bias
+
+HA Recorder 09:00–10:10 CET, seven 10-minute queries with allow_truncation=false; all eight required entities cover each of 14 five-minute windows completely. Main hour 09:00–10:00, next two closed windows through 10:10. CO ON, CWU OFF, defrost OFF throughout. First six windows continuously running (20–40 Hz), seventh includes the natural stop, last five main windows idle. TDEF never <=0 C (minimum 3.3 C); no qualifying cold-running windows, no temperature flags, and no new defrost event or evaluable event-level hit/miss/false alarm. Do not count warm or idle windows as valid negative controls for cold-running threshold performance. FACT/FSET remain channel labels, not independently verified semantics.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | FACT/FSET Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|
+|09:05|4.212|6.860|7.610|-0.750|3.398|2.648|33.857/33.850|
+|09:10|4.818|6.830|7.634|-0.804|2.816|2.012|23.139/23.210|
+|09:15|4.084|6.910|7.629|-0.719|3.545|2.826|35.858/35.909|
+|09:20|4.884|6.900|7.659|-0.759|2.775|2.016|25.881/25.875|
+|09:25|4.070|6.870|7.720|-0.850|3.650|2.800|32.256/32.391|
+|09:30|4.627|6.960|7.751|-0.791|3.124|2.333|29.800/29.746|
+|09:35|6.501|7.070|7.741|-0.671|1.240|0.569|7.558/7.703|
+|09:40|7.801|8.279|7.776|0.503|-0.025|0.478|0/0|
+|09:45|8.156|8.940|7.820|1.119|-0.336|0.783|0/0|
+|09:50|8.139|9.270|7.820|1.449|-0.318|1.131|0/0|
+|09:55|8.207|9.360|7.861|1.499|-0.346|1.153|0/0|
+|10:00|8.187|9.410|7.851|1.559|-0.337|1.223|0/0|
+|10:05|8.120|9.430|7.859|1.571|-0.261|1.310|0/0|
+|10:10|8.025|9.340|7.900|1.440|-0.125|1.315|0/0|
+
+TAO bias changed sign without any defrost: -0.791 K in the last fully running window, +0.503 K by 09:40, +1.571 K by 10:05. Independent temperature changed only +0.108 K between 09:30 and 10:05 window means, while TAO rose 2.47 K. Idle/airflow-related local thermal effects are a plausible confounder in addition to post-defrost warming; not a causal demonstration or justification for a fixed offset. Frozen thresholds unchanged.
+
+Readback 10:55:30 CET: plan b69437f0c456f90eb5e327da8b4c1159 remains staged, digest matches, HA queue ON/current=1, CO ON, CWU/defrost OFF, 40/40 Hz. Service active, v0.2 main/invocation and all 15 embedded module hashes match pinned baseline a2194c3c9951917282e064fa6374d40a2d6367db, Auto/ready, fault/pending/blocker clear, R141/R241 age 0.2/0.1 s, unified_audit present. Top-level NFW schema 3 unavailable/no_v03_summary; v0.2 nested summary 18264 accepted, 16700424 written bytes, failed (historical quota). v0.3 not installed or recording. No new raw frames. Diagnostics retained 24h series last RSS 83775488 B vs old baseline 68861952 B (not an instantaneous OS measurement), 8 threads vs 7; 24h RSS growth 905216 B, write rate 22612603 B/day vs baseline 30658799; warnings empty, no new independent CRC/short-frame read. Do not attribute historical RAM increase to v0.3. No production, queue, controls, baseline or schedule changes.
