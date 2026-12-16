@@ -992,3 +992,29 @@ HA Recorder 13:00–14:10 CET seven ten-minute queries allow_truncation=false (m
 |14:10|7.355|8.840|8.668|0.172|1.314|1.485|-0.02|0/0|
 
 * Partial observed coverage, excluded from clean context comparison. Natural stop transition window 13:20–25 excluded from stable heating comparison. Bias changes from -0.700 K at 13:20 to +0.550 K at 13:35, independent sensor +0.180 K, a 1.25 K bias shift within ~14 min after stop. Later idle bias declines as independent outside warms. During stable running bias -0.70 to -0.75 K across mean channel frequencies 25–37 Hz; no independent label or causal validation. This extends evidence of state-dependent offset without defrost and shows idle offset is not constant. Frozen thresholds unchanged. No production, queue, actuator, baseline, threshold or schedule changes.
+
+
+## 2026-12-16 15:55 CET — third natural-start TAO replication
+
+Read-only HA plan/info/report and template: expected plan applied, digest and v0.3 main/runtime hashes match, 14 other embedded modules independently compared against a2194c3c9951917282e064fa6374d40a2d6367db and all match. Current baseline same blob as pinned (e114ddccf3c85b6bf2cecd0555e258d0a61bcf70), ledger remains historical v0.2. Service active, invocation bdb12ace7fa048fc82ddf688d61d79d1 unchanged from prior check and different from v0.2. 15:54:20 queue off/current=0, CO on, CWU/defrost off, FACT/FSET 22/21. Reports 15:54:30 and 15:55:11 CET: Auto/ready, fault/pending/blocker clear, R141/R241 fresh (last 0/0.3 s), unified_audit available. Primary NFW schema 3 available, diagnostic-only/no writes, same session 448034d81c7c4e1c800bad2816c3c961, complete/source_stale, source_fresh=false; accepted/dropped/invalid/duplicates/gaps/adapter_errors/completed/incomplete all 0, written_bytes=257. Nested detail explicitly latest=null, events=0, no full frames, no masks or pre-coverage to assess; no valid six-hour trial. RSS 66396160 B (~63.32 MiB), 6 threads (7 at first read), CRC/short_frames/write_failures/write_timeouts 0, reconnects=2, 21560998 B/day extrapolated vs baseline 30658799; not active-recorder workload. SSH non-PQ warning unchanged; successful return codes.
+
+HA Recorder 14:00–15:10 CET, seven 10-min queries allow_truncation=false (max 377 returned segments/entity/query), 12 main closed five-minute windows and two follow-up windows. All eight entities 300 s valid coverage per window. CO on, CWU/defrost off throughout. Natural FACT start 14:32:17.716, FSET becomes positive 14:32:20.805; preceding observed stop 13:20:39.409, idle ~71 min 38.3 s. Main hour FACT positive 1662.284 s, still running through 15:10, no defrost start/end or recovery observed. Minimum observed TDEF +0.6 C; zero cold-running eligible windows, no evaluable threshold hits/misses/false alarms or flagged censored outcomes. 14:05 and 14:10 overlap earlier follow-up, not double counted. Current report also identifies target_changed 28→29 C around 14:53:06 and context change around 14:57:13; do not treat affected windows as unchanged-control comparisons. No full historical setting audit performed; causal inference limited.
+
+| End CET | TDEF C | TAO C | Independent C | TAO−outside K | outside−TDEF K | TAO−TDEF K | TDEF trend K/min | FACT/FSET Hz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|14:05|7.526|9.110|8.760|0.351|1.233|1.584|-0.02|0/0|
+|14:10|7.355|8.840|8.668|0.172|1.314|1.485|-0.02|0/0|
+|14:15|7.348|8.850|8.630|0.220|1.282|1.502|0.02|0/0|
+|14:20|7.368|8.860|8.590|0.270|1.222|1.492|0.02|0/0|
+|14:25|7.381|8.810|8.560|0.250|1.178|1.429|-0.02|0/0|
+|14:30|7.392|8.850|8.493|0.357|1.101|1.458|-0.02|0/0|
+|14:35|6.049|8.670|8.434|0.236|2.385|2.622|-0.70|21.638/20.161|
+|14:40|2.580|7.660|8.345|-0.685|5.765|5.080|-0.32|40/40|
+|14:45|3.364|7.140|8.152|-1.012|4.788|3.777|0.24|39.500/39.551|
+|14:50|3.845|7.120|8.100|-0.980|4.255|3.275|-0.04|29.555/29.565|
+|14:55*|3.413|6.990|8.007|-1.017|4.595|3.577|0.12|34.965/35.092|
+|15:00*|3.487|6.840|7.890|-1.050|4.403|3.353|-0.02|35.248/34.821|
+|15:05|3.683|6.820|7.802|-0.982|4.119|3.137|-0.06|30.933/30.884|
+|15:10|3.693|6.750|7.707|-0.957|4.014|3.057|0.22|29.455/29.600|
+
+* Setting/context transition; startup window 14:30–35 and subsequent warm-up also not stable-control samples. Bias shifts +0.357 K at 14:30 to -1.012 K at 14:45, independent sensor -0.341 K, net bias change -1.369 K about 13 min after start. Third observed warm-coil start with negative shift, supporting state dependence rather than a fixed calibration offset. At constant 40 Hz in window ending 14:40 approach reaches 5.765 K independent / 5.080 K native, then declines as TDEF recovers; warm TDEF excludes both flags. Later bias near -1 K at mean frequency channels ~29–35 Hz, no independently verified frequency labels or causal frequency effect. Frozen pilot thresholds unchanged. No production, queue, actuator, baseline, threshold or schedule changes.
