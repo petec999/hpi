@@ -13,6 +13,88 @@ from _hpi_unified_history import project as _unified_build, record as _uh_record
 from _hpi_unified_up_recheck import apply as _uur_apply
 from _hpi_adaptive_policy import Regulator, Sample, LEVELS, Learning, STOP_HYSTERESIS, HysteresisObserver, AdaptiveReport, NativeThresholds, RegisterWatch, DefrostTrace, HeaterCounter, OperationMonitor, PassiveInsights, ExperimentGuard, ContinuousTrial, CapacityLearning
 
+class _IndoorEvent:
+    """HA event state, independent of successful API poll time."""
+    MAX_HOLD = 7200
+
+    def __init__(self, g):
+        self.g = g
+        self.sample = None
+        self.fetch = g['_hpi_ha_number']
+        self.lock = threading.Lock()
+
+    def read(self, url, headers, minimum, maximum, timeout, *, with_report=False):
+        if with_report and (minimum, maximum) == (-40., 80.):
+            cfg = self.g['config']['HOMEASSISTANT']
+            entity = cfg['insidesensor']
+            if url == cfg['HAADDR'] + ':' + cfg['HAPORT'] + '/api/states/' + entity:
+                with self.lock:
+                    try:
+                        with self.g['requests'].get(url, headers=headers, timeout=timeout) as response:
+                            response.raise_for_status()
+                            if response.status_code != 200:
+                                raise ValueError('HA unexpected HTTP status')
+                            return self.accept(entity, response.json())
+                    except Exception:
+                        self.sample = None
+                        raise
+        return self.fetch(url, headers, minimum, maximum, timeout, with_report=with_report)
+
+    def accept(self, entity, data):
+        from datetime import datetime
+        if not isinstance(data, dict) or data.get('entity_id') != entity:
+            raise ValueError('HA unexpected room entity')
+        attrs = data.get('attributes')
+        if (not isinstance(attrs, dict) or attrs.get('restored')
+                or attrs.get('unit_of_measurement') != '°C'
+                or attrs.get('device_class') != 'temperature'):
+            raise ValueError('HA invalid room attributes')
+        raw = data.get('state')
+        if not isinstance(raw, (str, int, float)) or isinstance(raw, bool):
+            raise ValueError('HA invalid room state')
+        value = float(raw)
+        if not math.isfinite(value) or not -40 <= value <= 80:
+            raise ValueError('HA invalid room value')
+        stamp = data.get('last_reported') or data.get('last_updated')
+        if not isinstance(stamp, str):
+            raise ValueError('HA missing report time')
+        dt = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        now = time.time()
+        if dt.utcoffset() is None or not -5 <= now-dt.timestamp() <= self.MAX_HOLD:
+            raise ValueError('HA room report outside event limit')
+        result = round(value, 1), min(now, dt.timestamp())
+        self.sample = (*result, time.monotonic(), entity)
+        return result
+
+    def valid(self, row, wall, limit):
+        sample = self.sample
+        return bool(sample and sample[3] == self.g['config']['HOMEASSISTANT']['insidesensor']
+                    and sample[:2] == (row.get('value'), row.get('ts'))
+                    and 0 <= time.monotonic()-sample[2] <= min(limit, 180)
+                    and 0 <= wall-sample[1] <= self.MAX_HOLD)
+
+    def report(self):
+        sample = self.sample
+        if not sample:
+            return dict(state='no_valid_poll')
+        age = time.time()-sample[1]
+        limit = self.g['_hpi_ha_temp_max_age']()
+        ok = self.valid(self.g.get('_temp_primary',{}).get('intemp',{}), time.time(), limit)
+        return dict(state=('reported' if age <= limit else 'held') if ok else 'expired',
+                    report_age_s=int(age), poll_age_s=int(time.monotonic()-sample[2]),
+                    limit_s=limit, hold_s=self.MAX_HOLD)
+
+
+def _install_indoor_event(runtime):
+    # The embedded runtime can be constructed before the input helpers exist.
+    g = runtime.g
+    if (not hasattr(runtime, '_indoor_event') and callable(g.get('_hpi_ha_number'))
+            and callable(g.get('_hpi_ha_temp_max_age'))):
+        reader = _IndoorEvent(g)
+        runtime._indoor_event = reader
+        g['_hpi_ha_number'] = reader.read
+
+
 class SelectionBlocked(ValueError):
     """Safe, fixed activation reason exposed to authenticated UI."""
 
@@ -272,6 +354,7 @@ class Runtime:
     SIZES={"R101":6,"R141":16,"R201":1,"R241":22}
     def __init__(self,g,learning_path=None):
         self.g=g
+        _install_indoor_event(self)
         self.lock=threading.RLock()
         self.serial_lock=threading.RLock()
         self.frames_lock=threading.Lock()
@@ -1823,6 +1906,7 @@ class Runtime:
         decision=None
         try:
             self.last_tick=now
+            _install_indoor_event(self)
             _local_ch_start(self)
             try:
                 _nfw_start(self)
@@ -2229,6 +2313,10 @@ class Runtime:
             max_age=180
             if row.get("src")=="ha" and "_hpi_ha_temp_max_age" in self.g:
                 max_age=self.g["_hpi_ha_temp_max_age"]()
+                if key=="intemp" and hasattr(self,"_indoor_event"):
+                    if not self._indoor_event.valid(row,wall,max_age):
+                        return None
+                    max_age=self._indoor_event.MAX_HOLD
             if self.raw(key+"_status")!="ok" or not 0<=wall-self.number(row.get("ts"))<=max_age:
                 return None
             value=self.number(row.get("value"))
@@ -2369,7 +2457,8 @@ class Runtime:
                 blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
-            return dict(self.status,local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
+            return dict(self.status,indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
+                        local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
                         ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
                         fault_pl=self.display_reason(None,self.fault) if self.fault else None,
