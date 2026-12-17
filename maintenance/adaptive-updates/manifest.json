@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "One-shot CH +1 K for up to 30 min on sustained room deficit with local rollback and R101 confirmation",
-  "main_sha256": "d41b0b3eb8dcadc15a734ec867b748e815ae5115398bf18128147aa35033eb8c",
+  "description": "Handle HA indoor change-only reports with original timestamp, bounded hold and independent poll expiry",
+  "main_sha256": "bb810d4cf88f755e316f12b196aaf8a066c5e72d984a83a5f753bee6cff71244",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "65a3c12b60a1aeb0bacfb1abd6abbcb4fb92e1d86bff157865cc85d8e0b29168",
-      "new_sha256": "8e0fc6af6327194552ca5ba915ccd17ad77d9c27027be1a012c518712ced5f4e"
+      "old_sha256": "8e0fc6af6327194552ca5ba915ccd17ad77d9c27027be1a012c518712ced5f4e",
+      "new_sha256": "20a8dd15066fa19ccea846958d992ce7df898abcd5731bde4c9742a0c499cecd"
     }
   ]
 }
