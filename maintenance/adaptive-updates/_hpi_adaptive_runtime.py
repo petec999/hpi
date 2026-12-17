@@ -1,4 +1,4 @@
-"""Conservative opt-in integration with Stable. No changes to heat demand or setpoints."""
+"""Adaptive integration with a single bounded local CH trial."""
 import threading
 import time
 import math
@@ -1823,6 +1823,7 @@ class Runtime:
         decision=None
         try:
             self.last_tick=now
+            _local_ch_start(self)
             try:
                 _nfw_start(self)
             except Exception:
@@ -2368,7 +2369,7 @@ class Runtime:
                 blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
-            return dict(self.status,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
+            return dict(self.status,local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
                         ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
                         fault_pl=self.display_reason(None,self.fault) if self.fault else None,
@@ -3656,3 +3657,221 @@ def _nfw_summary(runtime):
     except Exception:
         return {"state": "summary_unavailable",
                 "diagnostic_only": True, "write_authorized": False}
+
+# Local CH lease. No edit of config, GPIO, MQTT, bus polling or curve table.
+class _LocalCHLease:
+    STOP = 1797840000  # exclusive end of the observation campaign, UTC
+    START = 1797526800
+    def __init__(self, rt, directory):
+        self.rt = rt
+        self.path = Path(directory) / '.adaptive-ch-one-shot-01.json'
+        self.since = self.context = self.prev = None
+        self.born = time.monotonic()
+        self.until = self.sent = self.next_try = 0
+        self.previous_stamp = -1
+        self.retries = 0
+        self.state = 'armed'
+        self.reason = 'initial'
+        self.row = {}
+        self.last_log = -1e9
+        if self.path.is_symlink():
+            raise ValueError('invalid lease file')
+        if self.path.exists():
+            row = json.loads(self.path.read_text())
+            if (row.get('version') != 1 or type(row.get('base')) is not int
+                    or not 28 <= row['base'] <= 34 or type(row.get('done')) is not bool):
+                raise ValueError('invalid lease')
+            self.row = row
+            self.state = 'done' if row['done'] else 'return'
+            self.reason = 'recovered'
+
+    def save(self, row):
+        parent = self.path.parent
+        fd, tmp = tempfile.mkstemp(dir=str(parent), prefix='.ch-tmp-')
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                json.dump(row, stream, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.path)
+            fd = os.open(str(parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        self.row = row
+
+    def change(self, state, reason):
+        self.state, self.reason = state, reason
+
+    def finish(self, why):
+        self.save(dict(self.row, done=True, result=why, ended=int(time.time())))
+        self.change('done', why)
+
+    def report(self):
+        return dict(state=self.state, reason=self.reason, base=self.row.get('base'),
+                    started=self.row.get('start'), remaining=max(0,int(self.until-time.monotonic()))
+                    if self.state in ('confirm','active') else 0)
+
+    def notify(self):
+        now = time.monotonic()
+        key = (self.state,self.reason)
+        if key != getattr(self,'last_key',None) or now-self.last_log >= 300:
+            self.rt.g['logging'].info('CH_LEASE_01 %s',json.dumps(self.report(),sort_keys=True))
+            self.last_key,self.last_log = key,now
+
+    def safe_sample(self, now):
+        r = self.rt
+        with r.frames_lock:
+            frames = dict(r.frames)
+        s, zone, base, _ = r.snapshot(frames)
+        stamp,frame = frames['R101']
+        if (any(not 0 <= time.monotonic()-t <= 10 for t,_ in frames.values())
+                or tuple(r.g['R101']) != tuple(frame) or r.g.get('newframe')
+                or r.pending is not None or not s.fresh or s.error or s.override
+                or s.defrost or s.dhw or zone != 'normal'
+                or (int(frame[0])&7)!=5 or not r.flag(r.raw('pch')) or r.g.get('heatingcurve') != 'manual'
+                or not 25 <= base <= 45 or not float(base).is_integer()
+                or r.g['PyHaier'].Get3way(list(frames['R141'][1])) != 'CH'):
+            raise ValueError('guard')
+        return s, int(base), stamp
+
+    def eligible(self, s, base, wall):
+        r = self.rt
+        cfg = r.curve_settings()
+        if not cfg or cfg['mode']!='manual' or not 28 <= base <= 34:
+            return 'curve'
+        outside = r.fresh_room_sensor('outtemp',wall)
+        room = r.fresh_room_sensor('intemp',wall)
+        if room is None or outside is None or not 15 <= room < 19.5:
+            return 'comfort_or_sensor'
+        points = _ac03_points(cfg['points'])
+        if (points != tuple(map(float,r.g['hcman'])) or
+                points[_ac03_raw_band(outside)] != base):
+            return 'base_mismatch'
+        if (r.control!='auto' or r.fault is not None or r.resume_requested
+                or not s.heating or s.mode!='quiet' or not s.relay
+                or not 15 <= min(s.hz,s.requested_hz) or max(s.hz,s.requested_hz)>45
+                or abs(s.hz-s.requested_hz)>3 or not 15<=s.return_temp<=base+2
+                or not s.return_temp <= s.supply_temp < base+4):
+            return 'operating_guard'
+        return None
+
+    def write(self, target, now):
+        r=self.rt
+        self.sent=now
+        if self.state=='return':
+            self.retries+=1
+            self.next_try=now+min(600,35*2**min(5,self.retries-1))
+        else:
+            self.next_try=now
+        r.learning.cancel()
+        r.learning_before=None
+        r.reg.reset()
+        _, ok=r.g['new_tempchange']('heat',target,'1')
+        if ok is not True:
+            self.change('return','no_ack')
+
+    def step(self, now, wall):
+        if self.state in ('done','expired'):
+            return
+        if self.state=='armed' and wall>=self.STOP-1800:
+            self.change('expired','campaign_end')
+            return
+        if self.state in ('active','confirm'):
+            if now>=self.until or wall>=self.row['start']+1800 or wall<self.row['start']-2:
+                self.change('return','timeout')
+        try:
+            s,base,stamp=self.safe_sample(now)
+        except Exception:
+            self.since=None
+            self.change('armed' if self.state=='armed' else 'return','guard_or_telemetry')
+            return
+        if self.state=='armed':
+            if not self.path.parent.is_dir() or not callable(self.rt.g.get('new_tempchange')):
+                self.since=None
+                self.reason='missing_interface'
+                return
+            reason=self.eligible(s,base,wall)
+            if reason or s.target!=base or now-self.born<600 or wall<self.START:
+                self.since=None
+                self.reason=reason or 'warmup_or_target'
+                return
+            if (self.since is None or self.context!=base or now-self.prev>15):
+                self.since,self.context=now,base
+            self.prev=now
+            self.reason='qualifying'
+            if now-self.since<300:
+                return
+            # Journal the intent before a command can reach the serial queue.
+            self.save(dict(version=1,base=base,start=wall,done=False))
+            self.change('return','prepared')
+            self.until=now+1800
+            s2,b2,_=self.safe_sample(time.monotonic())
+            if (b2!=base or s2.target!=base or self.eligible(s2,b2,time.time())
+                    or time.monotonic()-now>2):
+                self.finish('preflight_changed')
+                return
+            if not self.path.is_file() or json.loads(self.path.read_text())!=self.row:
+                self.finish('journal_check_failed')
+                return
+            self.change('confirm','issued')
+            self.write(base+1,now)
+            return
+        owned=self.row['base']+1
+        if stamp<=self.sent or stamp==self.previous_stamp:
+            return
+        self.previous_stamp=stamp
+        if self.state=='confirm' and s.target!=owned and now-self.sent<30:
+            return
+        if s.target!=owned:
+            # Never overwrite a distinct operator or native setpoint.
+            if now-self.sent>=12:
+                self.finish('base_confirmed' if s.target==base else 'external_target')
+            return
+        if base!=self.row['base']:
+            if base==owned:
+                self.finish('native_base_now_matches')
+            else:
+                self.change('return','curve_changed')
+        elif self.state in ('confirm','active'):
+            reason=self.eligible(s,base,wall)
+            if not reason:
+                self.change('active','r101_confirmed')
+                return
+            self.change('return',reason)
+        if self.state=='return' and now>=self.next_try:
+            # Only restore the current native target, never an old curve point.
+            self.change('return','await_base_readback')
+            self.write(base,now)
+
+    def run(self):
+        while True:
+            try:
+                with self.rt.lock, self.rt.serial_lock:
+                    self.step(time.monotonic(),time.time())
+            except Exception as exc:
+                self.since=None
+                self.change('return' if self.row and not self.row['done'] else 'armed',
+                            type(exc).__name__)
+            try:
+                self.notify()
+            except Exception:
+                pass
+            if self.state in ('done','expired'):
+                return
+            time.sleep(3)
+
+def _local_ch_start(rt):
+    if hasattr(rt,'_ch_lease_attempt'):
+        return
+    rt._ch_lease_attempt=True
+    try:
+        job=_LocalCHLease(rt,rt.resume_path.parent)
+        rt._ch_lease=job
+        threading.Thread(target=job.run,name='CH-Lease-01',daemon=True).start()
+    except Exception:
+        rt.g['logging'].exception('CH_LEASE_01 startup failed')
