@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Qualify continuously valid held event-based indoor state for minus-one CH trial without fabricating a sensor report",
-  "main_sha256": "38611e7459dc8452067f52161981f376317d74f76524014ce9282c0ab649af3f",
+  "description": "Fix monotonic ordering of held indoor qualification; preserve all comfort and cycle guards",
+  "main_sha256": "01cb151cc330f96f2c52f1fc32ad3c4285c08b73d3e6c420cb02dde37174345f",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "dad3c02ee6e65378e2b7d6e0a096f92daabe60aaeb4aa8997720fdc2bad83c14",
-      "new_sha256": "f94f3dc0d6191d2c078ca9a445b78c8daae8fce3a6924df9b8304611680163cc"
+      "old_sha256": "f94f3dc0d6191d2c078ca9a445b78c8daae8fce3a6924df9b8304611680163cc",
+      "new_sha256": "ef577ffafffaa35985b8353787913f2b182efe083bf20b08ec324be1bebe8a6d"
     }
   ]
 }

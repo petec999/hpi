@@ -4098,13 +4098,16 @@ class _LocalCHMinus(_LocalCHLease):
         self.room_reports=self.room_reports[-16:]
         return room
 
-    def room_qualified(self,now,room):
+    def room_qualified(self,room):
         # Distinct event reports remain evidence, never manufactured by polling.
         # A continuously valid held state is separately valid after 10 minutes.
         if room<20.3:
             return False
         if len(self.room_reports)>=2 and self.room_reports[-1][1]>=self.room_reports[-2][1]-.01:
             return True
+        # Read monotonic AFTER observed_room: step/preflight capture their
+        # time before observing, so their timestamp is necessarily earlier.
+        now=time.monotonic()
         return (self.room_stable_since is not None and self.room_seen is not None
                 and 0<=now-self.room_seen<=20 and now-self.room_stable_since>=600)
 
@@ -4149,7 +4152,7 @@ class _LocalCHMinus(_LocalCHLease):
         if room is None:
             return 'comfort_or_sensor'
         if starting:
-            if not self.room_qualified(now,room):
+            if not self.room_qualified(room):
                 return 'room_trend_or_margin'
             if self.cycle_start is None or not 0<=now-self.cycle_start<=900:
                 return 'wait_natural_start'
