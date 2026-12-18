@@ -3999,6 +3999,28 @@ class _LocalCHMinus(_LocalCHLease):
     def __init__(self, rt, directory):
         self.rt = rt
         self.path = Path(directory) / '.adaptive-ch-minus-one-shot-01.json'
+        # One explicitly deployed repeat after a proven safety return from
+        # loss of the heater/Airwell guard; retain original audit journal.
+        previous = self.path
+        repeat = Path(directory) / '.adaptive-ch-minus-one-shot-02.json'
+        if repeat.exists() or repeat.is_symlink():
+            # A journal for the repeat takes recovery precedence even when
+            # the previous audit file is unavailable.
+            self.path = repeat
+        elif previous.is_file() and not previous.is_symlink():
+            record = json.loads(previous.read_text())
+            if (record.get('version') == 1 and record.get('done') is True
+                    and _ac03_num(record.get('start'))
+                    and type(record.get('base')) is int and 28 <= record['base'] <= 34
+                    and record.get('result') == 'base_confirmed'
+                    and record.get('return_reason') == 'heater_or_airwell'
+                    and all(_ac03_num(record.get(k)) for k in
+                            ('confirmed', 'return_requested', 'return_ack', 'restored', 'ended', 'room'))
+                    and 20.0 <= record['room'] <= 30
+                    and record['start'] <= record['confirmed'] <= record['return_requested']
+                    <= record['return_ack'] <= record['restored']
+                    and record['return_ack'] <= record['ended'] <= record['restored']):
+                self.path = repeat
         self.since = self.context = self.prev = None
         self.born = time.monotonic()
         self.until = self.sent = self.next_try = 0
