@@ -3760,7 +3760,7 @@ def _nfw_summary(runtime):
 
 # Local CH lease. No edit of config, GPIO, MQTT, bus polling or curve table.
 class _LocalCHLease:
-    STOP = 1797840000  # exclusive end of the observation campaign, UTC
+    STOP = 1798099200  # 24 Dec 09:00 CET, after minus campaign
     START = 1797526800
     def __init__(self, rt, directory):
         self.rt = rt
@@ -3875,6 +3875,17 @@ class _LocalCHLease:
         if ok is not True:
             self.change('return','no_ack')
 
+    def minus_clear(self):
+        minus=getattr(self.rt,'_ch_minus_lease',None)
+        if minus is None:
+            return False
+        return (minus.state=='expired' and not minus.row or
+                minus.state=='done' and minus.row.get('done') is True and
+                (minus.row.get('result')=='base_confirmed' and
+                 minus.row.get('confirmed') and minus.row.get('return_ack') and minus.row.get('restored') or
+                 minus.row.get('result') in ('preflight_changed','journal_check_failed')
+                 and not minus.row.get('confirmed')))
+
     def step(self, now, wall):
         if self.state in ('done','expired'):
             return
@@ -3891,6 +3902,10 @@ class _LocalCHLease:
             self.change('armed' if self.state=='armed' else 'return','guard_or_telemetry')
             return
         if self.state=='armed':
+            if not self.minus_clear():
+                self.since=None
+                self.reason='minus_not_terminal'
+                return
             if not self.path.parent.is_dir() or not callable(self.rt.g.get('new_tempchange')):
                 self.since=None
                 self.reason='missing_interface'
@@ -4052,9 +4067,9 @@ class _LocalCHMinus(_LocalCHLease):
         p=getattr(self.rt,'_ch_lease',None)
         if p is None:
             return False
-        # The positive trial must be terminal; unresolved or external
-        # ownership is never treated as proof of return.
-        return (p.state=='expired' and not p.row or
+        # Plus is intentionally waiting behind minus. If upgrading from
+        # a previous active positive lease, its recovery still has priority.
+        return (p.state in ('armed','expired') and not p.row or
                 p.state=='done' and p.row.get('done') is True and
                 p.row.get('result') in ('base_confirmed','preflight_changed','journal_check_failed'))
 
@@ -4107,7 +4122,7 @@ class _LocalCHMinus(_LocalCHLease):
     def guard(self,s,base,now,wall,room,starting):
         r=self.rt
         if not self.plus_clear():
-            return 'plus_not_terminal'
+            return 'plus_active_or_unresolved'
         if not self.current_base(base,wall):
             return 'base_unconfirmed'
         if r.control!='auto' or r.fault is not None or r.resume_requested or not s.heating or s.mode!='quiet' or not s.relay:
