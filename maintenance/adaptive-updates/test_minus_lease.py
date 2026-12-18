@@ -186,4 +186,40 @@ class Tests(unittest.TestCase):
   pos=self.positive()
   del self.rt._ch_minus_lease
   self.assertFalse(pos.minus_clear())
+ def interrupted_journal(self,**changes):
+  row=dict(version=1,done=True,base=30,start=1797840000.,
+    confirmed=1797840005.,return_reason='heater_or_airwell',return_requested=1797840900.,
+    return_ack=1797840902.,restored=1797840914.5,ended=1797840914,room=20,
+    result='base_confirmed')
+  row.update(changes)
+  old=Path(self.tmp.name)/'.adaptive-ch-minus-one-shot-01.json'
+  old.write_text(json.dumps(row));return old
+ def test_repeat_only_interrupted_exact_trial(self):
+  old=self.interrupted_journal();before=old.read_bytes();self.job=self.make()
+  self.assertEqual(self.job.path.name,'.adaptive-ch-minus-one-shot-02.json')
+  self.assertEqual(self.job.state,'armed');self.assertEqual(self.commands,[])
+  self.start();self.assertEqual(old.read_bytes(),before)
+  self.job=self.make();self.advance();self.advance(13)
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.commands,[29,30])
+  self.job=self.make();self.assertEqual(self.job.state,'done');self.advance()
+  self.assertEqual(self.commands,[29,30]);self.assertEqual(old.read_bytes(),before)
+ def test_no_repeat_on_other_return_reason(self):
+  self.interrupted_journal(return_reason='room_drop');self.job=self.make()
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.job.path.name,'.adaptive-ch-minus-one-shot-01.json')
+ def test_no_repeat_without_ack(self):
+  self.interrupted_journal(return_ack=None);self.job=self.make()
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.commands,[])
+ def test_no_repeat_for_unfinished_original(self):
+  self.interrupted_journal(done=False);self.job=self.make()
+  self.assertEqual(self.job.state,'return');self.assertEqual(self.job.path.name,'.adaptive-ch-minus-one-shot-01.json')
+ def test_repeat_preserves_plus_gate(self):
+  self.interrupted_journal();self.job=self.make();pos=self.positive()
+  self.assertFalse(pos.minus_clear())
+  self.rt._ch_lease.state='active';self.job.born=0;self.advance()
+  self.assertEqual(self.job.reason,'plus_active_or_unresolved');self.assertEqual(self.commands,[])
+ def test_repeat_recovers_if_original_audit_missing(self):
+  old=self.interrupted_journal();self.job=self.make();self.start()
+  old.unlink();self.job=self.make();self.assertEqual(self.job.state,'return')
+  self.advance();self.advance(13);self.assertEqual(self.commands,[29,30])
+  self.assertEqual(self.job.state,'done')
 if __name__=='__main__':unittest.main(verbosity=2)
