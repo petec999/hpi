@@ -68,7 +68,7 @@ class Tests(unittest.TestCase):
  def test_heater_wait(self):
   self.start();self.heater=False;self.advance();self.assertEqual(self.commands,[29]);self.heater=True;self.advance();self.assertEqual(self.commands,[29,30])
  def test_plus_gate(self):
-  self.rt._ch_lease.state='armed';self.job.born=0;self.advance();self.assertEqual(self.job.reason,'plus_not_terminal');self.assertEqual(self.commands,[])
+  self.rt._ch_lease.state='active';self.job.born=0;self.advance();self.assertEqual(self.job.reason,'plus_active_or_unresolved');self.assertEqual(self.commands,[])
  def test_plus_external_target(self):
   self.rt._ch_lease.state='done';self.rt._ch_lease.row={'done':True,'result':'external_target'};self.assertFalse(self.job.plus_clear())
  def test_not_qualified_without_two_reports(self):
@@ -86,4 +86,35 @@ class Tests(unittest.TestCase):
   self.assertEqual(self.commands,[29]);self.advance(30);self.assertEqual(self.job.row['result'],'correction_not_confirmed')
  def test_deadline(self):
   clock.w=self.job.STOP;self.advance();self.assertEqual(self.job.state,'expired')
+ def test_minus_permitted_while_plus_armed(self):
+  self.rt._ch_lease.state='armed';self.start()
+ def test_minus_blocked_while_plus_recovering(self):
+  self.rt._ch_lease.state='return';self.job.born=0;self.advance();self.assertEqual(self.job.reason,'plus_active_or_unresolved')
+ def positive(self):
+  pos=ns['_LocalCHLease'](self.rt,self.tmp.name)
+  pos.born=0
+  pos.safe_sample=lambda now:(self.s,self.base,clock.t)
+  pos.eligible=lambda s,b,w:None
+  self.rt._ch_minus_lease=self.job
+  return pos
+ def test_plus_waits_while_minus_armed(self):
+  pos=self.positive();pos.step(clock.t,clock.w);self.assertEqual(pos.reason,'minus_not_terminal');self.assertEqual(self.commands,[])
+ def test_plus_waits_while_minus_active(self):
+  self.start();pos=self.positive();pos.step(clock.t,clock.w);self.assertEqual(pos.reason,'minus_not_terminal')
+ def test_plus_waits_while_minus_return_pending(self):
+  self.start();self.job.state='return';pos=self.positive();self.assertFalse(pos.minus_clear())
+ def test_plus_allowed_only_after_proven_return(self):
+  self.test_start_then_stop();pos=self.positive();self.assertTrue(pos.minus_clear())
+ def test_plus_rejects_minus_ambiguous_finish(self):
+  self.test_external_target();pos=self.positive();self.assertFalse(pos.minus_clear())
+ def test_plus_allowed_if_minus_expired_unsent(self):
+  self.job.state='expired';pos=self.positive();self.assertTrue(pos.minus_clear())
+ def test_plus_ignores_minus_gate_when_recovering(self):
+  pos=self.positive();pos.save(dict(version=1,base=30,start=clock.w-100,done=False));pos.change('return','recovered')
+  self.s.target=31;pos.step(clock.t,clock.w)
+  self.assertEqual(self.commands,[30])
+ def test_missing_minus_blocks_positive(self):
+  pos=self.positive()
+  del self.rt._ch_minus_lease
+  self.assertFalse(pos.minus_clear())
 if __name__=='__main__':unittest.main(verbosity=2)
