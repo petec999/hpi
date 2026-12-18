@@ -15,7 +15,10 @@ from _hpi_adaptive_policy import Regulator, Sample, LEVELS, Learning, STOP_HYSTE
 
 class _IndoorEvent:
     """HA event state, independent of successful API poll time."""
-    MAX_HOLD = 7200
+    # Preserve the physical report time. A successful poll only confirms
+    # HA still holds the state, not that the room device transmitted.
+    MAX_HOLD = 7200  # Adaptive decisions, including the one-shot lease
+    STATE_HOLD = 12 * 3600  # HA state accepted by the core indoor reader
 
     def __init__(self, g):
         self.g = g
@@ -60,18 +63,18 @@ class _IndoorEvent:
             raise ValueError('HA missing report time')
         dt = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
         now = time.time()
-        if dt.utcoffset() is None or not -5 <= now-dt.timestamp() <= self.MAX_HOLD:
+        if dt.utcoffset() is None or not -5 <= now-dt.timestamp() <= self.STATE_HOLD:
             raise ValueError('HA room report outside event limit')
         result = round(value, 1), min(now, dt.timestamp())
         self.sample = (*result, time.monotonic(), entity)
         return result
 
-    def valid(self, row, wall, limit):
+    def valid(self, row, wall, limit, *, observation=False):
         sample = self.sample
         return bool(sample and sample[3] == self.g['config']['HOMEASSISTANT']['insidesensor']
                     and sample[:2] == (row.get('value'), row.get('ts'))
                     and 0 <= time.monotonic()-sample[2] <= min(limit, 180)
-                    and 0 <= wall-sample[1] <= self.MAX_HOLD)
+                    and 0 <= wall-sample[1] <= (self.STATE_HOLD if observation else self.MAX_HOLD))
 
     def report(self):
         sample = self.sample
@@ -79,8 +82,12 @@ class _IndoorEvent:
             return dict(state='no_valid_poll')
         age = time.time()-sample[1]
         limit = self.g['_hpi_ha_temp_max_age']()
-        ok = self.valid(self.g.get('_temp_primary',{}).get('intemp',{}), time.time(), limit)
-        return dict(state=('reported' if age <= limit else 'held') if ok else 'expired',
+        row = self.g.get('_temp_primary',{}).get('intemp',{})
+        ok = self.valid(row, time.time(), limit, observation=True)
+        state = 'reported' if age <= limit else 'held'
+        if age > self.MAX_HOLD:
+            state = 'held_observation'
+        return dict(state=state if ok else 'expired', state_hold_s=self.STATE_HOLD,
                     report_age_s=int(age), poll_age_s=int(time.monotonic()-sample[2]),
                     limit_s=limit, hold_s=self.MAX_HOLD)
 
