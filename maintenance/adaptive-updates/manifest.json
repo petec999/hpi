@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Separate HA indoor state retention (12h) from Adaptive decision age (2h), keeping poll expiry and original timestamps",
-  "main_sha256": "d27a42290406f804119782fdd4d3fa26ff8155b729112933b2328d282dc43aa2",
+  "description": "Independent local one-shot minus one CO curve with comfort and existing lease interlock",
+  "main_sha256": "9236800bd6bd0d8875dbcee17578aeec3a18e178a4daf198b315f80790922ea0",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "20a8dd15066fa19ccea846958d992ce7df898abcd5731bde4c9742a0c499cecd",
-      "new_sha256": "d1693d328abd64169e4773abbc81bb786ff69901a3d6e4279d4266ca8fd43e36"
+      "old_sha256": "d1693d328abd64169e4773abbc81bb786ff69901a3d6e4279d4266ca8fd43e36",
+      "new_sha256": "11e2ca0374cbe4a733e9cebf2ff180281234afb55aba093592b2e577f4bbbfff"
     }
   ]
 }
