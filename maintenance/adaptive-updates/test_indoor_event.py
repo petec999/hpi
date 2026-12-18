@@ -75,7 +75,7 @@ class Indoor(unittest.TestCase):
         self.age(7200)
         self.poll()
         self.assertEqual(self.room(),19.3)
-        for age in [7201,-6]:
+        for age in [43201,-6]:
             self.age(age)
             with self.assertRaises(ValueError):
                 self.poll()
@@ -113,4 +113,31 @@ class Indoor(unittest.TestCase):
         self.assertIsNone(self.room())
         self.poll()
         self.g['_temp_primary']['intemp']['ts']+=1
+        self.assertIsNone(self.room())
+
+    def test_long_stable_state_does_not_authorize_control(self):
+        for age in [7201,10740,29700,43200]:
+            self.age(age)
+            self.assertEqual(self.poll(),self.wall-age)
+            self.assertEqual(self.r._indoor_event.report()['state'],'held_observation')
+            self.assertIsNone(self.room())
+        self.age(0)
+        self.data['state']='19.2'
+        self.poll()
+        self.assertEqual(self.room(),19.2)
+
+    def test_poll_cannot_renew_report(self):
+        self.age(7190)
+        stamp=self.poll()
+        self.wall+=20
+        self.mono+=20
+        self.assertIsNone(self.room())
+        self.assertEqual(self.poll(),stamp)
+        self.assertIsNone(self.room())
+        self.mono+=181
+        self.assertEqual(self.r._indoor_event.report()['state'],'expired')
+        self.data['state']='unavailable'
+        with self.assertRaises(ValueError):
+            self.poll()
+        self.assertEqual(self.r._indoor_event.report()['state'],'no_valid_poll')
         self.assertIsNone(self.room())
