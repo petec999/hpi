@@ -71,8 +71,8 @@ class Tests(unittest.TestCase):
   self.rt._ch_lease.state='active';self.job.born=0;self.advance();self.assertEqual(self.job.reason,'plus_active_or_unresolved');self.assertEqual(self.commands,[])
  def test_plus_external_target(self):
   self.rt._ch_lease.state='done';self.rt._ch_lease.row={'done':True,'result':'external_target'};self.assertFalse(self.job.plus_clear())
- def test_not_qualified_without_two_reports(self):
-  self.job.born=0;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+ def test_no_two_report_gate_but_cycle_still_required(self):
+  self.job.born=0;self.advance();self.assertEqual(self.job.reason,'wait_natural_start')
  def hold_room(self,seconds):
   for _ in range(seconds//3):
    clock.t+=3;clock.w+=3;self.job.observed_room(clock.w)
@@ -101,23 +101,23 @@ class Tests(unittest.TestCase):
   self.job.observed_room(clock.w)
   self.job.cycle_start=tick-60
   self.assertIsNone(self.job.guard(self.s,self.base,tick,clock.w,self.room,True))
- def test_held_just_before_threshold(self):
+ def test_held_before_old_threshold_qualifies(self):
   self.job.observed_room(clock.w);self.hold_room(597)
-  self.assertFalse(self.job.room_qualified(self.room))
- def test_held_missing_poll_resets_stability(self):
+  self.assertTrue(self.job.room_qualified(self.room))
+ def test_valid_room_after_missing_poll_no_trend_delay(self):
   self.job.observed_room(clock.w);self.hold_room(600)
-  self.room=None;self.job.observed_room(clock.w);self.room=20.6
+  self.room=None;self.assertIsNone(self.job.observed_room(clock.w));self.room=20.6
   self.job.observed_room(clock.w)
-  self.assertFalse(self.job.room_qualified(self.room))
+  self.assertTrue(self.job.room_qualified(self.room))
  def test_held_stale_timestamp_rejected(self):
   self.job.observed_room(clock.w);self.hold_room(600)
   self.rt.g['_temp_primary']['intemp']['ts']=clock.w-7201
   self.assertIsNone(self.job.observed_room(clock.w))
- def test_decline_restarts_hold(self):
+ def test_decline_above_floor_does_not_block_start(self):
   self.job.observed_room(clock.w);self.hold_room(600)
   self.room=20.3;self.rt.g['_temp_primary']['intemp']['ts']=clock.w
   self.job.observed_room(clock.w)
-  self.assertFalse(self.job.room_qualified(self.room));self.hold_room(600)
+  self.assertTrue(self.job.room_qualified(self.room));self.hold_room(600)
   self.assertTrue(self.job.room_qualified(self.room))
  def test_below_floor_never_qualifies(self):
   self.room=19.9;self.job.observed_room(clock.w);self.hold_room(600)
@@ -134,10 +134,10 @@ class Tests(unittest.TestCase):
   self.test_valid_event_hold_qualifies_without_second_report()
   self.room=19.9;self.advance()
   self.assertEqual(self.commands,[29,30])
- def test_gap_resets_held_qualification(self):
+ def test_gap_then_valid_report_no_trend_delay(self):
   self.job.observed_room(clock.w);self.hold_room(600)
   clock.t+=21;clock.w+=21;self.job.observed_room(clock.w)
-  self.assertFalse(self.job.room_qualified(self.room))
+  self.assertTrue(self.job.room_qualified(self.room))
  def test_held_report_does_not_change_timestamp(self):
   stamp=self.rt.g['_temp_primary']['intemp']['ts'];self.job.observed_room(clock.w);self.hold_room(600)
   self.assertEqual(self.job.room_reports,[(stamp,self.room)])
@@ -222,4 +222,16 @@ class Tests(unittest.TestCase):
   old.unlink();self.job=self.make();self.assertEqual(self.job.state,'return')
   self.advance();self.advance(13);self.assertEqual(self.commands,[29,30])
   self.assertEqual(self.job.state,'done')
+ def test_one_valid_report_floor_start(self):
+  self.room=20.0;self.job.born=clock.t-1000
+  self.s.hz=self.s.requested_hz=0;self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[29]);self.assertEqual(self.job.state,'active')
+ def test_stale_room_blocks_actual_start(self):
+  self.job.born=0;self.rt.g['_temp_primary']['intemp']['ts']=clock.w-7201
+  self.advance();self.assertEqual(self.job.reason,'comfort_or_sensor');self.assertEqual(self.commands,[])
+ def test_invalid_room_direct(self):
+  for value in (None,float('nan'),19.9):
+   self.assertFalse(self.job.room_qualified(value))
 if __name__=='__main__':unittest.main(verbosity=2)
