@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Allow one new guarded minus-one trial after a fully confirmed safety return; preserve both journals",
-  "main_sha256": "ce8e27fd07d2326d222d180a69b2ab5ffc87badfc849a2a3a1a4dde080639a5a",
+  "description": "Remove room trend start delay for minus one; preserve valid room and 20 C floor and all return guards",
+  "main_sha256": "bd7734054c530bf5cb77700dedf094e412244c8dc79b102eee6eff99a234fba3",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "f0b8c6053e820cc033b8619d07035d9675cd3744752c44ca9a21cbc11cea5cd8",
-      "new_sha256": "bd495b8f9387f29e16aaa00e2d3e3ba767d6d15e056629a3712ddc9ca0ab1821"
+      "old_sha256": "bd495b8f9387f29e16aaa00e2d3e3ba767d6d15e056629a3712ddc9ca0ab1821",
+      "new_sha256": "95abd71a006cae72319be1f4d72015b65aca571170e4a6683311c0e41d87111d"
     }
   ]
 }
