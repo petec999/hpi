@@ -4010,6 +4010,7 @@ class _LocalCHMinus(_LocalCHLease):
         self.last_idle = self.cycle_start = None
         self.was_running = False
         self.room_reports = []
+        self.room_stable_since = self.room_seen = self.room_previous = None
         self.airwell = None
         self.last_probe = -1e9
         if self.path.is_symlink():
@@ -4076,20 +4077,36 @@ class _LocalCHMinus(_LocalCHLease):
     def observed_room(self,wall):
         r=self.rt
         room=r.fresh_room_sensor('intemp',wall)
-        if room is None:
-            self.room_reports=[]
-            return None
         stamp=r.g.get('_temp_primary',{}).get('intemp',{}).get('ts')
-        if not _ac03_num(stamp) or not 0<=wall-stamp<=7200:
+        now=time.monotonic()
+        if room is None or not _ac03_num(stamp) or not 0<=wall-stamp<=7200:
             self.room_reports=[]
+            self.room_stable_since=self.room_seen=self.room_previous=None
             return None
         self.room_reports=[x for x in self.room_reports if 0<=wall-x[0]<=7200]
+        if (self.room_seen is None or not 0<=now-self.room_seen<=20
+                or self.room_previous is None or stamp<self.room_previous[0]
+                or room<self.room_previous[1]-.01
+                or (stamp==self.room_previous[0] and room!=self.room_previous[1])):
+            self.room_stable_since=now
+        self.room_seen=now
+        self.room_previous=(stamp,room)
         if not self.room_reports or stamp>self.room_reports[-1][0]:
             self.room_reports.append((stamp,room))
         elif stamp<self.room_reports[-1][0]:
             self.room_reports=[(stamp,room)]
         self.room_reports=self.room_reports[-16:]
         return room
+
+    def room_qualified(self,now,room):
+        # Distinct event reports remain evidence, never manufactured by polling.
+        # A continuously valid held state is separately valid after 10 minutes.
+        if room<20.3:
+            return False
+        if len(self.room_reports)>=2 and self.room_reports[-1][1]>=self.room_reports[-2][1]-.01:
+            return True
+        return (self.room_stable_since is not None and self.room_seen is not None
+                and 0<=now-self.room_seen<=20 and now-self.room_stable_since>=600)
 
     def record_cycle(self,s,now):
         if s.hz==s.requested_hz==0:
@@ -4132,7 +4149,7 @@ class _LocalCHMinus(_LocalCHLease):
         if room is None:
             return 'comfort_or_sensor'
         if starting:
-            if room<20.3 or len(self.room_reports)<2 or self.room_reports[-1][1]<self.room_reports[-2][1]-.01:
+            if not self.room_qualified(now,room):
                 return 'room_trend_or_margin'
             if self.cycle_start is None or not 0<=now-self.cycle_start<=900:
                 return 'wait_natural_start'

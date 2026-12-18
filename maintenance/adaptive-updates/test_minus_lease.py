@@ -73,6 +73,46 @@ class Tests(unittest.TestCase):
   self.rt._ch_lease.state='done';self.rt._ch_lease.row={'done':True,'result':'external_target'};self.assertFalse(self.job.plus_clear())
  def test_not_qualified_without_two_reports(self):
   self.job.born=0;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+ def hold_room(self,seconds):
+  for _ in range(seconds//3):
+   clock.t+=3;clock.w+=3;self.job.observed_room(clock.w)
+ def test_valid_event_hold_qualifies_without_second_report(self):
+  self.job.observed_room(clock.w);self.hold_room(600)
+  self.assertEqual(len(self.job.room_reports),1)
+  self.assertTrue(self.job.room_qualified(clock.t,self.room))
+  self.job.born=clock.t-1000;self.s.hz=self.s.requested_hz=0;self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[29]);self.assertEqual(self.job.state,'active')
+ def test_held_just_before_threshold(self):
+  self.job.observed_room(clock.w);self.hold_room(597)
+  self.assertFalse(self.job.room_qualified(clock.t,self.room))
+ def test_held_missing_poll_resets_stability(self):
+  self.job.observed_room(clock.w);self.hold_room(600)
+  self.room=None;self.job.observed_room(clock.w);self.room=20.6
+  self.job.observed_room(clock.w)
+  self.assertFalse(self.job.room_qualified(clock.t,self.room))
+ def test_held_stale_timestamp_rejected(self):
+  self.job.observed_room(clock.w);self.hold_room(600)
+  self.rt.g['_temp_primary']['intemp']['ts']=clock.w-7201
+  self.assertIsNone(self.job.observed_room(clock.w))
+ def test_decline_restarts_hold(self):
+  self.job.observed_room(clock.w);self.hold_room(600)
+  self.room=20.3;self.rt.g['_temp_primary']['intemp']['ts']=clock.w
+  self.job.observed_room(clock.w)
+  self.assertFalse(self.job.room_qualified(clock.t,self.room));self.hold_room(600)
+  self.assertTrue(self.job.room_qualified(clock.t,self.room))
+ def test_below_floor_never_qualifies(self):
+  self.room=20.2;self.job.observed_room(clock.w);self.hold_room(600)
+  self.assertFalse(self.job.room_qualified(clock.t,self.room))
+ def test_gap_resets_held_qualification(self):
+  self.job.observed_room(clock.w);self.hold_room(600)
+  clock.t+=21;clock.w+=21;self.job.observed_room(clock.w)
+  self.assertFalse(self.job.room_qualified(clock.t,self.room))
+ def test_held_report_does_not_change_timestamp(self):
+  stamp=self.rt.g['_temp_primary']['intemp']['ts'];self.job.observed_room(clock.w);self.hold_room(600)
+  self.assertEqual(self.job.room_reports,[(stamp,self.room)])
+  self.assertEqual(self.rt.g['_temp_primary']['intemp']['ts'],stamp)
  def test_airwell_stale(self):
   self.air=False;self.job.born=0;self.advance();self.assertEqual(self.job.reason,'heater_or_airwell')
  def test_low_room(self):

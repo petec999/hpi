@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Prioritize minus one CH experiment before positive with mutually exclusive local leases",
-  "main_sha256": "b74c9a64fe6180b512a4f5870a4ddad5e2eb3fb7deb25eecfad14514dcd79f23",
+  "description": "Qualify continuously valid held event-based indoor state for minus-one CH trial without fabricating a sensor report",
+  "main_sha256": "38611e7459dc8452067f52161981f376317d74f76524014ce9282c0ab649af3f",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "11e2ca0374cbe4a733e9cebf2ff180281234afb55aba093592b2e577f4bbbfff",
-      "new_sha256": "dad3c02ee6e65378e2b7d6e0a096f92daabe60aaeb4aa8997720fdc2bad83c14"
+      "old_sha256": "dad3c02ee6e65378e2b7d6e0a096f92daabe60aaeb4aa8997720fdc2bad83c14",
+      "new_sha256": "f94f3dc0d6191d2c078ca9a445b78c8daae8fce3a6924df9b8304611680163cc"
     }
   ]
 }
