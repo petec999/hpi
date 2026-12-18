@@ -120,8 +120,20 @@ class Tests(unittest.TestCase):
   self.assertFalse(self.job.room_qualified(self.room));self.hold_room(600)
   self.assertTrue(self.job.room_qualified(self.room))
  def test_below_floor_never_qualifies(self):
-  self.room=20.2;self.job.observed_room(clock.w);self.hold_room(600)
+  self.room=19.9;self.job.observed_room(clock.w);self.hold_room(600)
   self.assertFalse(self.job.room_qualified(self.room))
+ def test_floor_20_start_and_restart_recovery(self):
+  self.room=20.0
+  self.test_valid_event_hold_qualifies_without_second_report()
+  self.assertEqual(self.job.row['room'],20.0)
+  self.job=self.make();self.advance()
+  self.assertEqual(self.commands,[29,30])
+  self.advance(13);self.assertEqual(self.job.state,'done')
+ def test_floor_20_return_on_any_drop_below_floor(self):
+  self.room=20.0
+  self.test_valid_event_hold_qualifies_without_second_report()
+  self.room=19.9;self.advance()
+  self.assertEqual(self.commands,[29,30])
  def test_gap_resets_held_qualification(self):
   self.job.observed_room(clock.w);self.hold_room(600)
   clock.t+=21;clock.w+=21;self.job.observed_room(clock.w)
@@ -133,7 +145,7 @@ class Tests(unittest.TestCase):
  def test_airwell_stale(self):
   self.air=False;self.job.born=0;self.advance();self.assertEqual(self.job.reason,'heater_or_airwell')
  def test_low_room(self):
-  self.room=20.0;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+  self.room=19.9;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
  def test_no_retry_after_done(self):
   self.test_start_then_stop();self.job=self.make();self.advance();self.assertEqual(self.commands,[29,30])
  def test_unconfirmed_write(self):

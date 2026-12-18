@@ -4020,7 +4020,7 @@ class _LocalCHMinus(_LocalCHLease):
             if (row.get('version') != 1 or type(row.get('base')) is not int
                     or not 28 <= row['base'] <= 34 or type(row.get('done')) is not bool
                     or not _ac03_num(row.get('start')) or not _ac03_num(row.get('room'))
-                    or not 20.3 <= row['room'] <= 30):
+                    or not 20.0 <= row['room'] <= 30):
                 raise ValueError('invalid minus lease')
             self.row = row
             self.state = 'done' if row['done'] else 'return'
@@ -4101,7 +4101,7 @@ class _LocalCHMinus(_LocalCHLease):
     def room_qualified(self,room):
         # Distinct event reports remain evidence, never manufactured by polling.
         # A continuously valid held state is separately valid after 10 minutes.
-        if room<20.3:
+        if room<20.0:
             return False
         if len(self.room_reports)>=2 and self.room_reports[-1][1]>=self.room_reports[-2][1]-.01:
             return True
