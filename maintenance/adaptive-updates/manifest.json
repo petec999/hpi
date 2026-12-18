@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Allow minus-one test at 20.0 C, preserve 20 C abort floor and journal recovery",
-  "main_sha256": "335fc8d2cda94c23e447a704f79ea4bbd0e4cb491b45357f3c09e88c54beb299",
+  "description": "Allow one new guarded minus-one trial after a fully confirmed safety return; preserve both journals",
+  "main_sha256": "ce8e27fd07d2326d222d180a69b2ab5ffc87badfc849a2a3a1a4dde080639a5a",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "ef577ffafffaa35985b8353787913f2b182efe083bf20b08ec324be1bebe8a6d",
-      "new_sha256": "f0b8c6053e820cc033b8619d07035d9675cd3744752c44ca9a21cbc11cea5cd8"
+      "old_sha256": "f0b8c6053e820cc033b8619d07035d9675cd3744752c44ca9a21cbc11cea5cd8",
+      "new_sha256": "bd495b8f9387f29e16aaa00e2d3e3ba767d6d15e056629a3712ddc9ca0ab1821"
     }
   ]
 }
