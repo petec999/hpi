@@ -1,0 +1,89 @@
+import ast, json, math, os, tempfile, threading, unittest
+from pathlib import Path
+from types import SimpleNamespace
+source=Path(__file__).with_name('_hpi_adaptive_runtime.py').read_text()
+tree=ast.parse(source)
+nodes=[n for n in tree.body if isinstance(n,ast.ClassDef) and n.name in ('_LocalCHLease','_LocalCHMinus')]
+clock=SimpleNamespace(t=1000.,w=1797843600.,monotonic=lambda:clock.t,time=lambda:clock.w)
+ns=dict(time=clock,Path=Path,math=math,json=json,os=os,tempfile=tempfile,threading=threading,_ac03_num=lambda n:type(n) in (float,int) and math.isfinite(n))
+exec(compile(ast.Module(body=nodes,type_ignores=[]),'lease','exec'),ns)
+Lease=ns['_LocalCHMinus']
+class Tests(unittest.TestCase):
+ def setUp(self):
+  clock.t=1000.;clock.w=1797843600.
+  self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+  self.commands=[]
+  self.s=SimpleNamespace(target=30.,hz=40.,requested_hz=40.,return_temp=29.,supply_temp=31.,heating=True,mode='quiet',relay=True)
+  self.rt=SimpleNamespace(_ch_lease=SimpleNamespace(state='expired',row={}),control='auto',fault=None,resume_requested=False,
+    g={'new_tempchange':self.write,'_temp_primary':{'intemp':{'ts':clock.w-30}}},learning=SimpleNamespace(cancel=lambda:None),reg=SimpleNamespace(reset=lambda:None))
+  self.room=20.6;self.base=30;self.air=True;self.heater=True;self.safe=True;self.ack=True
+  self.job=self.make()
+ def write(self,kind,value,mode):
+  self.commands.append(value)
+  if self.ack:self.s.target=value
+  return None,self.ack
+ def make(self):
+  j=Lease(self.rt,self.tmp.name)
+  j.safe_sample=lambda now:(self.s,self.base,clock.t) if self.safe else (_ for _ in ()).throw(ValueError())
+  j.current_base=lambda base,wall:True
+  j.heater_off=lambda:self.heater
+  j.airwell_clear=lambda now:self.air
+  self.rt.fresh_room_sensor=lambda key,wall:self.room
+  return j
+ def advance(self,n=3):
+  clock.t+=n;clock.w+=n;self.job.step(clock.t,clock.w)
+ def start(self):
+  self.job.born=clock.t-1000
+  self.job.room_reports=[(clock.w-120,20.3),(clock.w-30,20.6)]
+  self.s.hz=self.s.requested_hz=0
+  self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands, [29]);self.assertEqual(self.job.state,'active')
+ def test_start_then_stop(self):
+  self.start();self.s.hz=self.s.requested_hz=0
+  self.advance();self.assertEqual(self.commands,[29,30])
+  self.advance(13);self.assertEqual(self.job.state,'done');self.assertEqual(self.job.row['result'],'base_confirmed')
+ def test_room_drop(self):
+  self.start();self.room=20.0;self.advance();self.assertEqual(self.commands,[29,30])
+ def test_room_loss(self):
+  self.start();self.room=None;self.advance();self.assertEqual(self.commands,[29,30])
+ def test_airwell_start(self):
+  self.start();self.air=False;self.advance();self.assertEqual(self.commands,[29,30])
+ def test_ownership_change(self):
+  self.start();self.rt.control='manual';self.advance();self.assertEqual(self.commands,[29]);self.assertEqual(self.job.state,'return')
+ def test_external_target(self):
+  self.start();self.s.target=32;self.advance(13);self.assertEqual(self.commands,[29]);self.assertEqual(self.job.state,'done')
+ def test_native_curve_changed(self):
+  self.start();self.base=31;self.advance();self.assertEqual(self.commands,[29,31])
+ def test_curve_matches_owned(self):
+  self.start();self.base=29;self.advance();self.assertEqual(self.commands,[29]);self.assertEqual(self.job.row['result'],'native_base_now_matches')
+ def test_restart_return(self):
+  self.start();self.job=self.make();self.advance();self.assertEqual(self.commands,[29,30]);self.advance(13);self.assertEqual(self.job.state,'done')
+ def test_timeout(self):
+  self.start();self.advance(7200);self.assertEqual(self.commands,[29,30])
+ def test_protection_wait(self):
+  self.start();self.safe=False;self.advance();self.assertEqual(self.commands,[29])
+  self.safe=True;self.advance();self.assertEqual(self.commands,[29,30])
+ def test_heater_wait(self):
+  self.start();self.heater=False;self.advance();self.assertEqual(self.commands,[29]);self.heater=True;self.advance();self.assertEqual(self.commands,[29,30])
+ def test_plus_gate(self):
+  self.rt._ch_lease.state='armed';self.job.born=0;self.advance();self.assertEqual(self.job.reason,'plus_not_terminal');self.assertEqual(self.commands,[])
+ def test_plus_external_target(self):
+  self.rt._ch_lease.state='done';self.rt._ch_lease.row={'done':True,'result':'external_target'};self.assertFalse(self.job.plus_clear())
+ def test_not_qualified_without_two_reports(self):
+  self.job.born=0;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+ def test_airwell_stale(self):
+  self.air=False;self.job.born=0;self.advance();self.assertEqual(self.job.reason,'heater_or_airwell')
+ def test_low_room(self):
+  self.room=20.0;self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+ def test_no_retry_after_done(self):
+  self.test_start_then_stop();self.job=self.make();self.advance();self.assertEqual(self.commands,[29,30])
+ def test_unconfirmed_write(self):
+  self.ack=False;self.job.born=0;self.job.room_reports=[(clock.w-120,20.3),(clock.w-30,20.6)]
+  self.s.hz=self.s.requested_hz=0;self.advance();self.s.hz=self.s.requested_hz=40
+  for _ in range(64):self.advance()
+  self.assertEqual(self.commands,[29]);self.advance(30);self.assertEqual(self.job.row['result'],'correction_not_confirmed')
+ def test_deadline(self):
+  clock.w=self.job.STOP;self.advance();self.assertEqual(self.job.state,'expired')
+if __name__=='__main__':unittest.main(verbosity=2)
