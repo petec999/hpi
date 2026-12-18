@@ -31,6 +31,8 @@ class _IndoorEvent:
             cfg = self.g['config']['HOMEASSISTANT']
             entity = cfg['insidesensor']
             if url == cfg['HAADDR'] + ':' + cfg['HAPORT'] + '/api/states/' + entity:
+                # Runtime-only reference for read-only independent Airwell guard.
+                self._minus_ha_probe = (url.rsplit('/api/states/',1)[0], dict(headers))
                 with self.lock:
                     try:
                         with self.g['requests'].get(url, headers=headers, timeout=timeout) as response:
@@ -1915,6 +1917,7 @@ class Runtime:
             self.last_tick=now
             _install_indoor_event(self)
             _local_ch_start(self)
+            _local_ch_minus_start(self)
             try:
                 _nfw_start(self)
             except Exception:
@@ -2465,7 +2468,8 @@ class Runtime:
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
             return dict(self.status,indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
-                        local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
+                        local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,
+                        local_ch_minus_lease=self._ch_minus_lease.report() if hasattr(self,"_ch_minus_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
                         ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
                         fault_pl=self.display_reason(None,self.fault) if self.fault else None,
@@ -3971,3 +3975,302 @@ def _local_ch_start(rt):
         threading.Thread(target=job.run,name='CH-Lease-01',daemon=True).start()
     except Exception:
         rt.g['logging'].exception('CH_LEASE_01 startup failed')
+
+# Distinct local one-shot, no changes to the earlier positive lease.
+class _LocalCHMinus(_LocalCHLease):
+    START = 1797566400
+    STOP = 1798099200  # 24 Dec 2026 09:00 CET, no later start
+    DURATION = 7200
+    def __init__(self, rt, directory):
+        self.rt = rt
+        self.path = Path(directory) / '.adaptive-ch-minus-one-shot-01.json'
+        self.since = self.context = self.prev = None
+        self.born = time.monotonic()
+        self.until = self.sent = self.next_try = 0
+        self.previous_stamp = -1
+        self.retries = 0
+        self.state, self.reason = 'armed','initial'
+        self.row = {}
+        self.last_log = -1e9
+        self.last_idle = self.cycle_start = None
+        self.was_running = False
+        self.room_reports = []
+        self.airwell = None
+        self.last_probe = -1e9
+        if self.path.is_symlink():
+            raise ValueError('invalid minus lease file')
+        if self.path.exists():
+            row = json.loads(self.path.read_text())
+            if (row.get('version') != 1 or type(row.get('base')) is not int
+                    or not 28 <= row['base'] <= 34 or type(row.get('done')) is not bool
+                    or not _ac03_num(row.get('start')) or not _ac03_num(row.get('room'))
+                    or not 20.3 <= row['room'] <= 30):
+                raise ValueError('invalid minus lease')
+            self.row = row
+            self.state = 'done' if row['done'] else 'return'
+            self.reason = 'recovered'
+
+    def report(self):
+        return dict(super().report(), correction_k=-1,
+                    confirmed=self.row.get('confirmed'), restored=self.row.get('restored'),
+                    return_requested=self.row.get('return_requested'), return_ack=self.row.get('return_ack'),
+                    return_reason=self.row.get('return_reason'), result=self.row.get('result'),
+                    ended=self.row.get('ended'), room_start=self.row.get('room'))
+
+    def notify(self):
+        now=time.monotonic()
+        key=(self.state,self.reason)
+        if key!=getattr(self,'last_key',None) or now-self.last_log>=300:
+            self.rt.g['logging'].info('CH_LEASE_MINUS_01 %s',json.dumps(self.report(),sort_keys=True))
+            self.last_key,self.last_log=key,now
+
+    def poll_airwell(self, now):
+        if now-self.last_probe<30:
+            return
+        self.last_probe=now
+        try:
+            root, headers = self.rt._indoor_event._minus_ha_probe
+            values=[]
+            for entity in ('climate.typ_split_ac','sensor.zamel_lew_01_electricity_meter_power_active_phase_1'):
+                with self.rt.g['requests'].get(root+'/api/states/'+entity, headers=headers, timeout=2) as res:
+                    res.raise_for_status()
+                    payload=res.json()
+                    if res.status_code!=200 or payload.get('entity_id')!=entity:
+                        raise ValueError('Airwell state')
+                    if entity.startswith('sensor.'):
+                        from datetime import datetime
+                        stamp = datetime.fromisoformat((payload.get('last_reported') or payload['last_updated']).replace('Z','+00:00'))
+                        if stamp.utcoffset() is None or not 0 <= time.time()-stamp.timestamp() <= 180:
+                            raise ValueError('Airwell power stale')
+                    values.append(payload['state'])
+            watts=float(values[1])
+            self.airwell=(time.monotonic(),values[0]=='off' and math.isfinite(watts) and 0<=watts<60)
+        except Exception:
+            self.airwell=None
+
+    def plus_clear(self):
+        p=getattr(self.rt,'_ch_lease',None)
+        if p is None:
+            return False
+        # The positive trial must be terminal; unresolved or external
+        # ownership is never treated as proof of return.
+        return (p.state=='expired' and not p.row or
+                p.state=='done' and p.row.get('done') is True and
+                p.row.get('result') in ('base_confirmed','preflight_changed','journal_check_failed'))
+
+    def observed_room(self,wall):
+        r=self.rt
+        room=r.fresh_room_sensor('intemp',wall)
+        if room is None:
+            self.room_reports=[]
+            return None
+        stamp=r.g.get('_temp_primary',{}).get('intemp',{}).get('ts')
+        if not _ac03_num(stamp) or not 0<=wall-stamp<=7200:
+            self.room_reports=[]
+            return None
+        self.room_reports=[x for x in self.room_reports if 0<=wall-x[0]<=7200]
+        if not self.room_reports or stamp>self.room_reports[-1][0]:
+            self.room_reports.append((stamp,room))
+        elif stamp<self.room_reports[-1][0]:
+            self.room_reports=[(stamp,room)]
+        self.room_reports=self.room_reports[-16:]
+        return room
+
+    def record_cycle(self,s,now):
+        if s.hz==s.requested_hz==0:
+            self.last_idle=now
+            self.was_running=False
+            self.cycle_start=None
+        elif min(s.hz,s.requested_hz)>0:
+            if not self.was_running:
+                self.cycle_start=now if self.last_idle is not None and 0<=now-self.last_idle<=45 else None
+            self.was_running=True
+
+    def current_base(self,base,wall):
+        r=self.rt
+        cfg=r.curve_settings()
+        outside=r.fresh_room_sensor('outtemp',wall)
+        if not cfg or cfg['mode']!='manual' or outside is None or not 28<=base<=34:
+            return False
+        points=_ac03_points(cfg['points'])
+        return points==tuple(map(float,r.g['hcman'])) and points[_ac03_raw_band(outside)]==base
+
+    def heater_off(self):
+        r=self.rt
+        with r.frames_lock:
+            stamp,frame=r.frames['R141']
+        return 0<=time.monotonic()-stamp<=10 and not bool(frame[3]&0x0100)
+
+    def airwell_clear(self,now):
+        return bool(self.airwell and self.airwell[1] and 0<=now-self.airwell[0]<=65)
+
+    def guard(self,s,base,now,wall,room,starting):
+        r=self.rt
+        if not self.plus_clear():
+            return 'plus_not_terminal'
+        if not self.current_base(base,wall):
+            return 'base_unconfirmed'
+        if r.control!='auto' or r.fault is not None or r.resume_requested or not s.heating or s.mode!='quiet' or not s.relay:
+            return 'operating_guard'
+        if not self.heater_off() or not self.airwell_clear(now):
+            return 'heater_or_airwell'
+        if room is None:
+            return 'comfort_or_sensor'
+        if starting:
+            if room<20.3 or len(self.room_reports)<2 or self.room_reports[-1][1]<self.room_reports[-2][1]-.01:
+                return 'room_trend_or_margin'
+            if self.cycle_start is None or not 0<=now-self.cycle_start<=900:
+                return 'wait_natural_start'
+        elif room<20 or room<=self.row['room']-.299:
+            return 'room_drop'
+        if min(s.hz,s.requested_hz)<15 or max(s.hz,s.requested_hz)>45 or abs(s.hz-s.requested_hz)>3:
+            return 'cycle_ended_or_frequency'
+        if not 15<=s.return_temp<=base+2 or not s.return_temp<=s.supply_temp<base+4:
+            return 'water_guard'
+        if s.supply_temp<(base-.5 if starting else base-1.5):
+            return 'water_shortfall'
+        return None
+
+    def write(self,target,now):
+        r=self.rt
+        self.sent=now
+        returning=self.state=='return'
+        if returning:
+            self.retries+=1
+            self.next_try=now+min(600,35*2**min(5,self.retries-1))
+        else:
+            self.next_try=now
+        r.learning.cancel()
+        r.learning_before=None
+        r.reg.reset()
+        _,ok=r.g['new_tempchange']('heat',target,'1')
+        if returning and ok is True:
+            self.save(dict(self.row,return_ack=time.time()))
+        if ok is not True:
+            self.change('return','no_ack')
+
+    def returning(self,why):
+        if self.state!='return' or not self.row.get('return_reason'):
+            self.save(dict(self.row,return_reason=why))
+        self.change('return',why)
+
+    def step(self,now,wall):
+        if self.state in ('done','expired'):
+            return
+        if self.state=='armed' and wall>=self.STOP-self.DURATION:
+            self.change('expired','campaign_end')
+            return
+        if self.state in ('active','confirm') and (now>=self.until or wall>=self.row['start']+self.DURATION or wall<self.row['start']-2):
+            self.returning('timeout')
+        room=self.observed_room(wall)
+        try:
+            s,base,stamp=self.safe_sample(now)
+        except Exception:
+            self.since=None
+            self.last_idle=self.cycle_start=None
+            self.was_running=False
+            if self.state!='armed':
+                self.returning('guard_or_telemetry')
+            else:
+                self.reason='guard_or_telemetry'
+            return
+        self.record_cycle(s,now)
+        if self.state=='armed':
+            reason=self.guard(s,base,now,wall,room,True)
+            if reason or s.target!=base or now-self.born<600 or wall<self.START or not callable(self.rt.g.get('new_tempchange')):
+                self.since=None
+                self.reason=reason or 'warmup_or_target'
+                return
+            if self.since is None or self.context!=base or now-self.prev>15:
+                self.since,self.context=now,base
+            self.prev=now
+            self.reason='qualifying'
+            if now-self.since<180:
+                return
+            self.save(dict(version=1,base=base,start=wall,room=room,done=False))
+            self.change('return','prepared')
+            self.until=now+self.DURATION
+            s2,b2,_=self.safe_sample(time.monotonic())
+            now2=time.monotonic()
+            if b2!=base or s2.target!=base or self.guard(s2,b2,now2,time.time(),self.observed_room(time.time()),True) or now2-now>2:
+                self.finish('preflight_changed')
+                return
+            if not self.path.is_file() or json.loads(self.path.read_text())!=self.row:
+                self.finish('journal_check_failed')
+                return
+            self.change('confirm','issued')
+            self.write(base-1,now)
+            if self.state=='return':
+                self.returning('no_ack')
+            return
+        owned=self.row['base']-1
+        if stamp<=self.sent or stamp==self.previous_stamp:
+            return
+        self.previous_stamp=stamp
+        if self.state=='confirm' and s.target!=owned and now-self.sent<30:
+            return
+        if s.target!=owned:
+            if now-self.sent>=12:
+                # Confirmation requires a recorded return command and subsequent
+                # native target readback, not merely a matching curve.
+                if s.target==base and self.row.get('return_ack') and self.row.get('confirmed'):
+                    self.save(dict(self.row,restored=wall))
+                    self.finish('base_confirmed')
+                else:
+                    self.finish('native_base_or_external_target' if self.row.get('confirmed') else 'correction_not_confirmed')
+            return
+        if not self.row.get('confirmed'):
+            self.save(dict(self.row,confirmed=wall))
+        if base!=self.row['base']:
+            if base==owned:
+                self.finish('native_base_now_matches')
+                return
+            self.returning('curve_changed')
+        elif self.state in ('confirm','active'):
+            reason=self.guard(s,base,now,wall,room,False)
+            if not reason:
+                self.change('active','r101_confirmed')
+                return
+            self.returning(reason)
+        if self.state=='return' and now>=self.next_try:
+            # Never write across native priorities, unknown curve, other
+            # controller ownership or a different operator target.
+            if not self.current_base(base,wall) or self.rt.control!='auto' or not self.heater_off():
+                self.reason='restore_wait_safe_base'
+                return
+            self.save(dict(self.row,return_requested=wall))
+            self.change('return','await_base_readback')
+            self.write(base,now)
+
+    def run(self):
+        while True:
+            try:
+                # HTTP outside runtime and serial locks.
+                self.poll_airwell(time.monotonic())
+                with self.rt.lock,self.rt.serial_lock:
+                    self.step(time.monotonic(),time.time())
+            except Exception as exc:
+                self.since=None
+                if self.row and not self.row.get('done'):
+                    self.change('return',type(exc).__name__)
+                else:
+                    self.change('armed',type(exc).__name__)
+            try:
+                self.notify()
+            except Exception:
+                pass
+            if self.state in ('done','expired'):
+                return
+            time.sleep(3)
+
+
+def _local_ch_minus_start(rt):
+    if hasattr(rt,'_ch_minus_attempt'):
+        return
+    rt._ch_minus_attempt=True
+    try:
+        job=_LocalCHMinus(rt,rt.resume_path.parent)
+        rt._ch_minus_lease=job
+        threading.Thread(target=job.run,name='CH-Lease-Minus-01',daemon=True).start()
+    except Exception:
+        rt.g['logging'].exception('CH_LEASE_MINUS_01 startup failed')
