@@ -285,4 +285,65 @@ class Tests(unittest.TestCase):
   self.held_observation();self.rt.raw=lambda key:'unknown'
   self.assertIsNone(self.job.observed_room(clock.w))
 
+ def third_collision(self,**changes):
+  old,second=self.second_terminal()
+  row=dict(version=1,done=True,base=29,start=clock.w-250,
+    confirmed=clock.w-245,ended=int(clock.w-9),room=21.5,
+    result='native_base_now_matches',return_reason='base_unconfirmed')
+  row.update(changes)
+  third=second.with_name('.adaptive-ch-minus-one-shot-03.json')
+  third.write_text(json.dumps(row));return old,second,third
+ def test_fourth_arms_only_verified_legacy_collision(self):
+  prior=self.third_collision();data=[x.read_bytes() for x in prior]
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'04')
+  self.start();self.assertEqual([x.read_bytes() for x in prior],data)
+ def test_fourth_no_retry_on_safety_return(self):
+  self.third_collision(return_reason='room_drop');self.job=self.make()
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.job.path.stem[-2:],'03')
+ def test_fourth_no_retry_without_confirm(self):
+  self.third_collision(confirmed=None);self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'03')
+ def test_fourth_no_retry_after_return_write(self):
+  self.third_collision(return_requested=clock.w-10);self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'03')
+ def test_fourth_no_retry_after_long_collision(self):
+  self.third_collision(start=clock.w-600);self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'03')
+ def test_fourth_rearm_next_natural_cycle_without_write(self):
+  self.third_collision();self.job=self.make();self.start()
+  fourth=self.job.path
+  self.base=29;self.advance()
+  self.assertEqual(self.job.path.stem[-2:],'05')
+  self.assertEqual(self.job.state,'armed');self.assertEqual(self.commands,[29])
+  saved=fourth.read_bytes();self.assertTrue(json.loads(saved)['retry_eligible'])
+  for _ in range(80):self.advance()
+  self.assertEqual(self.commands,[29])
+  self.s.hz=self.s.requested_hz=0;self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[29,28]);self.assertEqual(self.job.state,'active')
+  self.assertEqual(fourth.read_bytes(),saved)
+  self.base=28;self.advance()
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.commands,[29,28])
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'05')
+  self.assertEqual(self.job.state,'done')
+ def test_fifth_recovery_after_restart_before_new_trial(self):
+  self.third_collision();self.job=self.make();self.start()
+  self.base=29;self.advance();self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'05');self.assertEqual(self.job.state,'armed')
+  self.assertEqual(self.commands,[29])
+ def test_fourth_match_with_room_drop_no_retry(self):
+  self.third_collision();self.job=self.make();self.start()
+  self.base=29;self.room=19.9;self.advance()
+  self.assertEqual(self.job.state,'done');self.assertEqual(self.job.path.stem[-2:],'04')
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'04')
+ def test_fourth_unverified_matching_base_no_retry(self):
+  self.third_collision();self.job=self.make();self.start()
+  self.base=29;self.job.current_base=lambda b,w:False;self.advance()
+  self.assertEqual(self.job.state,'return');self.assertEqual(self.commands,[29])
+ def test_fourth_proven_return_no_fifth(self):
+  self.third_collision();self.job=self.make();self.test_start_then_stop()
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'04')
+  self.assertEqual(self.job.state,'done')
+
 if __name__=='__main__':unittest.main(verbosity=2)
