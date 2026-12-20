@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Third bounded minus trial after confirmed prior frequency return; accept verified HA held room observation locally; retain 20 C floor and all physical guards",
-  "main_sha256": "07269127936addf68dd796fb201501423e891ae35af2188417560eaa84da8061",
+  "description": "Fourth minus trial after native base collision; one bounded early-match retry on next natural cycle, preserved safety guards and audit journals",
+  "main_sha256": "c59f30d04513df8057370e31ecdeab572ebcd9a3448a63f92eaf6720a4f9fc3f",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "95abd71a006cae72319be1f4d72015b65aca571170e4a6683311c0e41d87111d",
-      "new_sha256": "a45b2ba9477986399d35df33285a5562222972095fce03cec87f06384a78f9d8"
+      "old_sha256": "a45b2ba9477986399d35df33285a5562222972095fce03cec87f06384a78f9d8",
+      "new_sha256": "b1565809fe9b4493d3500996e7ad46b03519402fc8202482e1c3aadf9bb0b985"
     }
   ]
 }
