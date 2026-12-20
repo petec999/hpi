@@ -4021,6 +4021,26 @@ class _LocalCHMinus(_LocalCHLease):
                     <= record['return_ack'] <= record['restored']
                     and record['return_ack'] <= record['ended'] <= record['restored']):
                 self.path = repeat
+        # Explicit third campaign: retain both prior journals. Recover the
+        # newest journal even when earlier audit files become unavailable.
+        third = Path(directory) / '.adaptive-ch-minus-one-shot-03.json'
+        if third.exists() or third.is_symlink():
+            self.path = third
+        elif self.path == repeat and repeat.is_file() and not repeat.is_symlink():
+            record = json.loads(repeat.read_text())
+            if (record.get('version') == 1 and record.get('done') is True
+                    and type(record.get('base')) is int and 28 <= record['base'] <= 34
+                    and record.get('result') == 'base_confirmed'
+                    and record.get('return_reason') == 'cycle_ended_or_frequency'
+                    and all(_ac03_num(record.get(k)) for k in
+                            ('start', 'confirmed', 'return_requested', 'return_ack',
+                             'restored', 'ended', 'room'))
+                    and 20.0 <= record['room'] <= 30
+                    and record['start'] <= record['confirmed'] <= record['return_requested']
+                    <= record['return_ack'] <= record['restored']
+                    and record['return_ack'] <= record['ended'] <= record['restored']
+                    and 0 <= record['return_requested']-record['confirmed'] < self.DURATION):
+                self.path = third
         self.since = self.context = self.prev = None
         self.born = time.monotonic()
         self.until = self.sent = self.next_try = 0
@@ -4099,9 +4119,23 @@ class _LocalCHMinus(_LocalCHLease):
     def observed_room(self,wall):
         r=self.rt
         room=r.fresh_room_sensor('intemp',wall)
-        stamp=r.g.get('_temp_primary',{}).get('intemp',{}).get('ts')
+        row=r.g.get('_temp_primary',{}).get('intemp',{})
+        stamp=row.get('ts')
+        hold=7200
+        # Distinguish an unchanged HA state from a lost poll. This exception
+        # is local to the minus lease; the global Adaptive gate is unchanged.
+        indoor=getattr(r,'_indoor_event',None)
+        if room is None and indoor is not None and row.get('src')=='ha':
+            try:
+                if (indoor.valid(row,wall,r.g['_hpi_ha_temp_max_age'](),observation=True)
+                        and r.raw('intemp_status')=='ok'
+                        and abs(float(row['value'])-float(r.raw('intemp')))<=0.11):
+                    room=float(row['value'])
+                    hold=indoor.STATE_HOLD
+            except (ValueError,TypeError,KeyError,AttributeError):
+                room=None
         now=time.monotonic()
-        if room is None or not _ac03_num(stamp) or not 0<=wall-stamp<=7200:
+        if room is None or not _ac03_num(stamp) or not 0<=wall-stamp<=hold:
             self.room_reports=[]
             self.room_stable_since=self.room_seen=self.room_previous=None
             return None

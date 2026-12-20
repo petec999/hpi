@@ -234,4 +234,55 @@ class Tests(unittest.TestCase):
  def test_invalid_room_direct(self):
   for value in (None,float('nan'),19.9):
    self.assertFalse(self.job.room_qualified(value))
+ def second_terminal(self,**changes):
+  old=self.interrupted_journal()
+  row=json.loads(old.read_text())
+  row.update(return_reason='cycle_ended_or_frequency')
+  row.update(changes)
+  second=old.with_name('.adaptive-ch-minus-one-shot-02.json')
+  second.write_text(json.dumps(row));return old,second
+ def test_third_preserves_prior_journals(self):
+  old,second=self.second_terminal();prior=[x.read_bytes() for x in (old,second)]
+  self.job=self.make();self.assertEqual(self.job.path.name,'.adaptive-ch-minus-one-shot-03.json')
+  self.start();self.assertEqual([x.read_bytes() for x in (old,second)],prior)
+  self.s.hz=self.s.requested_hz=0;self.advance();self.advance(13)
+  self.assertEqual(self.job.state,'done');self.job=self.make();self.assertEqual(self.job.state,'done')
+  self.advance();self.assertEqual(self.commands,[29,30])
+ def test_third_no_repeat_after_other_reason(self):
+  _,second=self.second_terminal(return_reason='room_drop')
+  self.job=self.make();self.assertEqual(self.job.path,second);self.assertEqual(self.job.state,'done')
+ def test_third_no_repeat_without_ack(self):
+  _,second=self.second_terminal(return_ack=None)
+  self.job=self.make();self.assertEqual(self.job.path,second)
+ def test_third_recovers_if_audit_files_missing(self):
+  old,second=self.second_terminal();self.job=self.make();self.start()
+  old.unlink();second.unlink();self.job=self.make();self.assertEqual(self.job.state,'return')
+  self.advance();self.advance(13);self.assertEqual(self.job.state,'done')
+  self.assertEqual(self.commands,[29,30])
+ def test_third_does_not_override_active_second(self):
+  _,second=self.second_terminal(done=False)
+  self.job=self.make();self.assertEqual(self.job.path,second);self.assertEqual(self.job.state,'return')
+ def held_observation(self,valid=True,age=10000):
+  row=self.rt.g['_temp_primary']['intemp']
+  row.update(src='ha',value=20.6,ts=clock.w-age)
+  self.rt._indoor_event=SimpleNamespace(STATE_HOLD=43200,valid=lambda *a,**k:valid)
+  self.rt.g['_hpi_ha_temp_max_age']=lambda:180
+  self.rt.raw=lambda key:'ok' if key=='intemp_status' else 20.6
+  self.room=None
+ def test_held_ha_observation_not_confused_with_lost_poll(self):
+  self.held_observation();self.assertEqual(self.job.observed_room(clock.w),20.6)
+  self.job.born=clock.t-1000;self.s.hz=self.s.requested_hz=0;self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[29]);self.assertEqual(self.job.state,'active')
+  self.rt._indoor_event.valid=lambda *a,**k:False
+  self.advance();self.assertEqual(self.commands,[29,30])
+ def test_held_ha_observation_expired(self):
+  self.held_observation(age=43201);self.assertIsNone(self.job.observed_room(clock.w))
+ def test_held_ha_observation_bad_poll(self):
+  self.held_observation(valid=False);self.assertIsNone(self.job.observed_room(clock.w))
+ def test_held_ha_observation_invalid_status(self):
+  self.held_observation();self.rt.raw=lambda key:'unknown'
+  self.assertIsNone(self.job.observed_room(clock.w))
+
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Remove room trend start delay for minus one; preserve valid room and 20 C floor and all return guards",
-  "main_sha256": "bd7734054c530bf5cb77700dedf094e412244c8dc79b102eee6eff99a234fba3",
+  "description": "Third bounded minus trial after confirmed prior frequency return; accept verified HA held room observation locally; retain 20 C floor and all physical guards",
+  "main_sha256": "07269127936addf68dd796fb201501423e891ae35af2188417560eaa84da8061",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "bd495b8f9387f29e16aaa00e2d3e3ba767d6d15e056629a3712ddc9ca0ab1821",
-      "new_sha256": "95abd71a006cae72319be1f4d72015b65aca571170e4a6683311c0e41d87111d"
+      "old_sha256": "95abd71a006cae72319be1f4d72015b65aca571170e4a6683311c0e41d87111d",
+      "new_sha256": "a45b2ba9477986399d35df33285a5562222972095fce03cec87f06384a78f9d8"
     }
   ]
 }
