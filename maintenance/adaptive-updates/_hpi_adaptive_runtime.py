@@ -4041,6 +4041,23 @@ class _LocalCHMinus(_LocalCHLease):
                     and record['return_ack'] <= record['ended'] <= record['restored']
                     and 0 <= record['return_requested']-record['confirmed'] < self.DURATION):
                 self.path = third
+        # A native base that becomes the owned target removes the offset.
+        # The fourth campaign is explicitly authorized; at most one further
+        # early, independently verified native match may rearm a fifth trial.
+        fourth = third.with_name('.adaptive-ch-minus-one-shot-04.json')
+        fifth = third.with_name('.adaptive-ch-minus-one-shot-05.json')
+        if fifth.exists() or fifth.is_symlink():
+            self.path = fifth
+        elif fourth.exists() or fourth.is_symlink():
+            self.path = fourth
+            if fourth.is_symlink():
+                raise ValueError('invalid minus lease file')
+            record = json.loads(fourth.read_text())
+            if self.retry_match(record) and record.get('retry_eligible') is True:
+                self.path = fifth
+        elif self.path == third and third.is_file() and not third.is_symlink():
+            if self.retry_match(json.loads(third.read_text())):
+                self.path = fourth
         self.since = self.context = self.prev = None
         self.born = time.monotonic()
         self.until = self.sent = self.next_try = 0
@@ -4068,8 +4085,34 @@ class _LocalCHMinus(_LocalCHLease):
             self.state = 'done' if row['done'] else 'return'
             self.reason = 'recovered'
 
+    @staticmethod
+    def retry_match(row):
+        return (row.get('version') == 1 and row.get('done') is True
+                and type(row.get('base')) is int and 28 <= row['base'] <= 34
+                and row.get('result') == 'native_base_now_matches'
+                and row.get('return_reason') in (None, 'base_unconfirmed')
+                and all(row.get(k) is None for k in ('return_requested','return_ack','restored'))
+                and all(_ac03_num(row.get(k)) for k in ('start','confirmed','ended','room'))
+                and 20 <= row['room'] <= 30
+                and row['start'] <= row['confirmed'] <= row['ended']
+                and 0 <= row['ended']-row['start'] < 300)
+
+    def rearm_after_match(self, now):
+        fifth=self.path.with_name('.adaptive-ch-minus-one-shot-05.json')
+        if fifth.exists() or fifth.is_symlink():
+            return
+        self.path=fifth
+        self.row={}
+        self.since=self.context=self.prev=None
+        self.last_idle=self.cycle_start=None
+        self.was_running=False
+        self.sent=self.until=self.next_try=0
+        self.previous_stamp=-1
+        self.retries=0
+        self.change('armed','native_match_wait_new_cycle')
+
     def report(self):
-        return dict(super().report(), correction_k=-1,
+        return dict(super().report(), correction_k=-1, attempt=self.path.stem[-2:],
                     confirmed=self.row.get('confirmed'), restored=self.row.get('restored'),
                     return_requested=self.row.get('return_requested'), return_ack=self.row.get('return_ack'),
                     return_reason=self.row.get('return_reason'), result=self.row.get('result'),
@@ -4307,7 +4350,23 @@ class _LocalCHMinus(_LocalCHLease):
             self.save(dict(self.row,confirmed=wall))
         if base!=self.row['base']:
             if base==owned:
+                # The native target agrees, so never write the obsolete base.
+                # A repeat is allowed only after a short verified collision,
+                # not after any protection/ownership/comfort return.
+                if base >= 28 and not self.current_base(base,wall):
+                    self.returning('base_unconfirmed')
+                    return
+                early=(self.path.stem.endswith('-04')
+                       and self.row.get('return_reason') in (None,'base_unconfirmed')
+                       and not any(self.row.get(k) is not None for k in
+                                   ('return_requested','return_ack','restored'))
+                       and 0 <= wall-self.row['start'] < 300
+                       and self.guard(s,base,now,wall,room,False) is None)
+                if early:
+                    self.save(dict(self.row,retry_eligible=True))
                 self.finish('native_base_now_matches')
+                if early and self.retry_match(self.row):
+                    self.rearm_after_match(now)
                 return
             self.returning('curve_changed')
         elif self.state in ('confirm','active'):
