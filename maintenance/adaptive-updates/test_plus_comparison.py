@@ -1,4 +1,5 @@
-import unittest, tempfile, threading
+import unittest, tempfile, threading, json
+from pathlib import Path
 from types import SimpleNamespace as S
 from test_minus_lease import ns, clock
 Lease=ns['_LocalCHLease']
@@ -30,4 +31,59 @@ class Plus(unittest.TestCase):
   self.assertEqual(self.commands,[30]);self.assertEqual(self.job.state,'confirm');self.assertEqual(self.job.row['room'],20.9)
   self.job.airwell=(clock.t,True);self.rt.frames['R141']=(clock.t,[0,0,0,0]);self.job.step(clock.t,clock.w);self.assertEqual(self.job.state,'active')
   self.room=21.2;clock.t+=3;clock.w+=3;self.job.airwell=(clock.t,True);self.rt.frames['R141']=(clock.t,[0,0,0,0]);self.job.step(clock.t,clock.w);self.assertEqual(self.commands,[30,29]);clock.t+=13;clock.w+=13;self.job.step(clock.t,clock.w);self.assertEqual(self.job.state,'done');self.assertEqual(self.job.row['result'],'base_confirmed')
+ def qualify(self):
+  self.job.born=clock.t-601
+  for _ in range(101):
+   self.job.airwell=(clock.t,True);self.rt.frames['R141']=(clock.t,[0,0,0,0]);self.job.step(clock.t,clock.w);clock.t+=3;clock.w+=3
+ def advance(self,n=3):
+  clock.t+=n;clock.w+=n;self.job.airwell=(clock.t,True);self.rt.frames['R141']=(clock.t,[0,0,0,0]);self.job.step(clock.t,clock.w)
+ def test_audit(self):
+  self.qualify();self.advance()
+  self.assertEqual(self.job.plus_report()['confirmed_target'],30)
+  self.room=21.2;self.advance();self.advance(13)
+  r=self.job.plus_report()
+  self.assertEqual(r['result'],'base_confirmed')
+  self.assertEqual(r['return_reason'],'room_rise')
+  self.assertEqual(r['restored_target'],29)
+  self.assertTrue(r['issued']<=r['command_ack']<=r['confirmed']<=r['last_confirmed']<=r['return_triggered']<=r['return_requested']<=r['return_ack']<=r['restored'])
+ def test_no_readback(self):
+  self.rt.g['new_tempchange']=lambda *args:(None,True)
+  self.qualify();self.advance(35)
+  self.assertEqual(self.job.plus_report()['result'],'correction_not_confirmed')
+  self.assertIsNone(self.job.plus_report()['confirmed'])
+ def test_spontaneous_base(self):
+  self.qualify();self.advance();self.s.target=29;self.advance(15)
+  self.assertEqual(self.job.plus_report()['result'],'native_base_without_return_ack')
+  self.assertIsNone(self.job.plus_report()['return_ack'])
+ def test_no_ack(self):
+  self.rt.g['new_tempchange']=lambda *args:(None,False)
+  self.qualify();self.advance(15)
+  self.assertEqual(self.job.plus_report()['result'],'correction_not_confirmed')
+  self.assertEqual(self.job.plus_report()['return_reason'],'no_ack')
+ def test_guard_loss(self):
+  self.qualify();self.advance();self.job.safe_sample=lambda now:(_ for _ in ()).throw(ValueError())
+  self.advance();self.assertEqual(self.job.plus_report()['return_reason'],'guard_or_telemetry')
+  self.job.safe_sample=lambda now:(self.s,29,now);self.advance();self.advance(13)
+  self.assertEqual(self.job.plus_report()['result'],'base_confirmed')
+ def test_repeat_only_once(self):
+  old=self.job.path
+  record=dict(version=1,base=29,start=clock.w-100,done=True,result='base_confirmed')
+  old.write_text(json.dumps(record))
+  new=Lease(self.rt,self.t.name)
+  self.assertEqual(new.path.stem[-2:],'02');self.assertEqual(new.state,'armed')
+  new.save(dict(record,confirmed=clock.w-50))
+  again=Lease(self.rt,self.t.name)
+  self.assertEqual(again.path,new.path);self.assertEqual(again.state,'done')
+  self.assertEqual(json.loads(old.read_text()),record)
+ def test_no_repeat_on_unresolved(self):
+  self.job.save(dict(version=1,base=29,start=clock.w-100,done=False))
+  new=Lease(self.rt,self.t.name)
+  self.assertEqual(new.path,self.job.path);self.assertEqual(new.state,'return')
+ def test_no_repeat_if_confirmed(self):
+  self.job.save(dict(version=1,base=29,start=clock.w-100,done=True,result='base_confirmed',confirmed=clock.w-90))
+  self.assertEqual(Lease(self.rt,self.t.name).state,'done')
+ def test_return_waits_for_control(self):
+  self.qualify();self.advance();self.rt.control='manual';self.advance()
+  self.assertEqual(self.commands,[30]);self.assertEqual(self.job.state,'return')
+  self.rt.control='auto';self.advance();self.advance(13);self.assertEqual(self.commands,[30,29])
 if __name__=='__main__':unittest.main(verbosity=2)
