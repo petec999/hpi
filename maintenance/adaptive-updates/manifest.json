@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Bounded positive comparison after minus terminal; valid held sensor, 21.5 C cap, 0.3 K rise return, heater and Airwell guards",
-  "main_sha256": "d644ae13a9e4fb2579d2a95fd8354ea44eede4a4a1a313b242b8ba1e1c8139c6",
+  "description": "One positive comparison repeat after historical unconfirmed lease; audited command ACK, fresh R101 confirmation, safe restore and outcome; existing safety guards retained",
+  "main_sha256": "31f666ca4f25ebfd9a1cbc654b005edfbf1a6c955921a3c51e4f1c551295a1a0",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "5151b44b9b1742d822bf635eecba4a35c22b9136a9a4a3def76b975ae465c9fe",
-      "new_sha256": "b8e7b4501665755452a1b9828eedd88c0999bcf3e93749939be24125e4e29d2c"
+      "old_sha256": "b8e7b4501665755452a1b9828eedd88c0999bcf3e93749939be24125e4e29d2c",
+      "new_sha256": "d2f1dbb0ef863926965d18fdac578716813377bc720e2a1e53c3f62f607c62bf"
     }
   ]
 }
