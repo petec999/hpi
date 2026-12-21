@@ -2468,7 +2468,7 @@ class Runtime:
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
             return dict(self.status,indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
-                        local_ch_lease=self._ch_lease.report() if hasattr(self,"_ch_lease") else None,
+                        local_ch_lease=self._ch_lease.plus_report() if hasattr(self,"_ch_lease") else None,
                         local_ch_minus_lease=self._ch_minus_lease.report() if hasattr(self,"_ch_minus_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
                         ready=blocker is None,activation_blocker=blocker,curve=curve,zone=zone,pending=self.pending is not None,fault=self.fault,
@@ -3765,6 +3765,17 @@ class _LocalCHLease:
     def __init__(self, rt, directory):
         self.rt = rt
         self.path = Path(directory) / '.adaptive-ch-one-shot-01.json'
+        previous = self.path
+        repeat = previous.with_name('.adaptive-ch-one-shot-02.json')
+        if repeat.exists() or repeat.is_symlink():
+            self.path = repeat
+        elif previous.is_file() and not previous.is_symlink():
+            old = json.loads(previous.read_text())
+            if (old.get('version') == 1 and old.get('done') is True
+                    and old.get('result') == 'base_confirmed'
+                    and _ac03_num(old.get('start')) and type(old.get('base')) is int
+                    and 28 <= old['base'] <= 34 and old.get('confirmed') is None):
+                self.path = repeat
         self.since = self.context = self.prev = None
         self.born = time.monotonic()
         self.until = self.sent = self.next_try = 0
@@ -3818,11 +3829,28 @@ class _LocalCHLease:
                     started=self.row.get('start'), remaining=max(0,int(self.until-time.monotonic()))
                     if self.state in ('confirm','active') else 0)
 
+    def plus_finish(self, why):
+        self.save(dict(self.row,last_confirmed=getattr(self,'last_confirmed',self.row.get('last_confirmed'))))
+        self.finish(why)
+
+    def plus_report(self):
+        return dict(self.report(), correction_k=1, attempt=self.path.stem[-2:],
+                    last_confirmed=getattr(self,'last_confirmed',self.row.get('last_confirmed')),
+                    **{k:self.row.get(k) for k in ('issued','command_ack','confirmed',
+                       'confirmed_target','return_triggered','return_reason',
+                       'return_requested','return_ack','restored','restored_target','result','ended')})
+
+    def plus_returning(self, why, wall):
+        if not self.row.get('return_reason'):
+            self.save(dict(self.row, return_reason=why, return_triggered=wall,
+                           last_confirmed=getattr(self,'last_confirmed',self.row.get('last_confirmed'))))
+        self.change('return',why)
+
     def notify(self):
         now = time.monotonic()
         key = (self.state,self.reason)
         if key != getattr(self,'last_key',None) or now-self.last_log >= 300:
-            self.rt.g['logging'].info('CH_LEASE_01 %s',json.dumps(self.report(),sort_keys=True))
+            self.rt.g['logging'].info('CH_LEASE_01 %s',json.dumps(self.plus_report(),sort_keys=True))
             self.last_key,self.last_log = key,now
 
     def safe_sample(self, now):
@@ -3894,8 +3922,11 @@ class _LocalCHLease:
         r.learning_before=None
         r.reg.reset()
         _, ok=r.g['new_tempchange']('heat',target,'1')
-        if ok is not True:
-            self.change('return','no_ack')
+        if ok is True:
+            key = 'return_ack' if self.state=='return' else 'command_ack'
+            self.save(dict(self.row, **{key:time.time()}))
+        else:
+            self.plus_returning('no_ack',time.time())
 
     def minus_clear(self):
         minus=getattr(self.rt,'_ch_minus_lease',None)
@@ -3916,12 +3947,15 @@ class _LocalCHLease:
             return
         if self.state in ('active','confirm'):
             if now>=self.until or wall>=self.row['start']+1800 or wall<self.row['start']-2:
-                self.change('return','timeout')
+                self.plus_returning('timeout',wall)
         try:
             s,base,stamp=self.safe_sample(now)
         except Exception:
             self.since=None
-            self.change('armed' if self.state=='armed' else 'return','guard_or_telemetry')
+            if self.state=='armed':
+                self.change('armed','guard_or_telemetry')
+            else:
+                self.plus_returning('guard_or_telemetry',wall)
             return
         if self.state=='armed':
             if not self.minus_clear():
@@ -3954,11 +3988,12 @@ class _LocalCHLease:
             s2,b2,_=self.safe_sample(time.monotonic())
             if (b2!=base or s2.target!=base or self.eligible(s2,b2,time.time())
                     or time.monotonic()-now>2):
-                self.finish('preflight_changed')
+                self.plus_finish('preflight_changed')
                 return
             if not self.path.is_file() or json.loads(self.path.read_text())!=self.row:
-                self.finish('journal_check_failed')
+                self.plus_finish('journal_check_failed')
                 return
+            self.save(dict(self.row, issued=time.time()))
             self.change('confirm','issued')
             self.write(base+1,now)
             return
@@ -3971,21 +4006,48 @@ class _LocalCHLease:
         if s.target!=owned:
             # Never overwrite a distinct operator or native setpoint.
             if now-self.sent>=12:
-                self.finish('base_confirmed' if s.target==base else 'external_target')
+                if not self.row.get('return_reason'):
+                    self.plus_returning('native_target_changed' if self.row.get('confirmed') else 'correction_not_confirmed',wall)
+                if s.target==base:
+                    self.save(dict(self.row,restored=wall,restored_target=s.target))
+                    if not self.row.get('confirmed'):
+                        self.plus_finish('correction_not_confirmed')
+                    elif self.row.get('return_ack') and self.row.get('return_requested'):
+                        self.plus_finish('base_confirmed')
+                    else:
+                        self.plus_finish('native_base_without_return_ack')
+                else:
+                    self.plus_finish('external_target')
             return
+        # Only evidence from a fresh post-write readback can establish ownership.
+        # A first readback following restart or a safety return is not a valid
+        # active-window start. Leave confirmation absent in that case.
+        if (self.state in ('confirm','active') and base==self.row['base']
+                and self.row.get('command_ack') is not None
+                and not self.row.get('confirmed')):
+            self.save(dict(self.row, confirmed=wall, confirmed_target=s.target))
         if base!=self.row['base']:
             if base==owned:
-                self.finish('native_base_now_matches')
+                self.plus_returning('curve_matches_owned',wall)
+                self.plus_finish('native_base_now_matches')
             else:
-                self.change('return','curve_changed')
+                self.plus_returning('curve_changed',wall)
         elif self.state in ('confirm','active'):
             reason=self.eligible(s,base,wall)
             if not reason:
+                self.last_confirmed=wall
                 self.change('active','r101_confirmed')
                 return
-            self.change('return',reason)
+            self.plus_returning(reason,wall)
         if self.state=='return' and now>=self.next_try:
+            if not self.row.get('return_reason'):
+                self.plus_returning('recovery',wall)
             # Only restore the current native target, never an old curve point.
+            if (not _LocalCHMinus.current_base(self,base,wall)
+                    or self.rt.control!='auto' or not _LocalCHMinus.heater_off(self)):
+                self.reason='restore_wait_safe_base'
+                return
+            self.save(dict(self.row,return_requested=wall))
             self.change('return','await_base_readback')
             self.write(base,now)
 
@@ -3997,8 +4059,15 @@ class _LocalCHLease:
                     self.step(time.monotonic(),time.time())
             except Exception as exc:
                 self.since=None
-                self.change('return' if self.row and not self.row['done'] else 'armed',
-                            type(exc).__name__)
+                if self.row and not self.row['done']:
+                    try:
+                        self.plus_returning(type(exc).__name__,time.time())
+                    except Exception:
+                        self.change('return','journal_error')
+                elif self.row and self.row['done']:
+                    self.change('done',self.row.get('result','recovered'))
+                else:
+                    self.change('armed',type(exc).__name__)
             try:
                 self.notify()
             except Exception:
