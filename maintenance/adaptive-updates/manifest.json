@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Fourth minus trial after native base collision; one bounded early-match retry on next natural cycle, preserved safety guards and audit journals",
-  "main_sha256": "c59f30d04513df8057370e31ecdeab572ebcd9a3448a63f92eaf6720a4f9fc3f",
+  "description": "Explicit sixth minus trial after early room-drop return; require newer verified room reference, retain immediate comfort safety",
+  "main_sha256": "00f40dce91be88687d715845d1ececf1e72e3c83dce682ffa8761366db34fa86",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "a45b2ba9477986399d35df33285a5562222972095fce03cec87f06384a78f9d8",
-      "new_sha256": "b1565809fe9b4493d3500996e7ad46b03519402fc8202482e1c3aadf9bb0b985"
+      "old_sha256": "b1565809fe9b4493d3500996e7ad46b03519402fc8202482e1c3aadf9bb0b985",
+      "new_sha256": "5151b44b9b1742d822bf635eecba4a35c22b9136a9a4a3def76b975ae465c9fe"
     }
   ]
 }
