@@ -3774,6 +3774,8 @@ class _LocalCHLease:
         self.reason = 'initial'
         self.row = {}
         self.last_log = -1e9
+        self.last_probe = -1e9
+        self.airwell = None
         if self.path.is_symlink():
             raise ValueError('invalid lease file')
         if self.path.exists():
@@ -3839,15 +3841,35 @@ class _LocalCHLease:
             raise ValueError('guard')
         return s, int(base), stamp
 
+    def positive_room(self, wall):
+        r=self.rt
+        room=r.fresh_room_sensor('intemp',wall)
+        row=r.g.get('_temp_primary',{}).get('intemp',{})
+        indoor=getattr(r,'_indoor_event',None)
+        if room is None and indoor is not None and row.get('src')=='ha':
+            try:
+                if (indoor.valid(row,wall,r.g['_hpi_ha_temp_max_age'](),observation=True)
+                        and r.raw('intemp_status')=='ok'
+                        and 0<=wall-float(row['ts'])<=7200
+                        and abs(float(row['value'])-float(r.raw('intemp')))<=0.11):
+                    room=float(row['value'])
+            except (ValueError,TypeError,KeyError,AttributeError):
+                room=None
+        return room
+
     def eligible(self, s, base, wall):
         r = self.rt
         cfg = r.curve_settings()
         if not cfg or cfg['mode']!='manual' or not 28 <= base <= 34:
             return 'curve'
         outside = r.fresh_room_sensor('outtemp',wall)
-        room = r.fresh_room_sensor('intemp',wall)
-        if room is None or outside is None or not 15 <= room < 19.5:
+        room = self.positive_room(wall)
+        if room is None or outside is None or not 15 <= room < 21.5:
             return 'comfort_or_sensor'
+        if self.row.get('room') is not None and room >= self.row['room']+.299:
+            return 'room_rise'
+        if not _LocalCHMinus.heater_off(self) or not _LocalCHMinus.airwell_clear(self,time.monotonic()):
+            return 'heater_or_airwell'
         points = _ac03_points(cfg['points'])
         if (points != tuple(map(float,r.g['hcman'])) or
                 points[_ac03_raw_band(outside)] != base):
@@ -3922,7 +3944,11 @@ class _LocalCHLease:
             if now-self.since<300:
                 return
             # Journal the intent before a command can reach the serial queue.
-            self.save(dict(version=1,base=base,start=wall,done=False))
+            room=self.positive_room(wall)
+            if room is None or not 15 <= room < 21.5:
+                self.since=None
+                return
+            self.save(dict(version=1,base=base,start=wall,done=False,room=room))
             self.change('return','prepared')
             self.until=now+1800
             s2,b2,_=self.safe_sample(time.monotonic())
@@ -3966,6 +3992,7 @@ class _LocalCHLease:
     def run(self):
         while True:
             try:
+                _LocalCHMinus.poll_airwell(self,time.monotonic())
                 with self.rt.lock, self.rt.serial_lock:
                     self.step(time.monotonic(),time.time())
             except Exception as exc:
