@@ -346,4 +346,63 @@ class Tests(unittest.TestCase):
   self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'04')
   self.assertEqual(self.job.state,'done')
 
+ def fourth_room_stop(self,**changes):
+  prior=self.third_collision()
+  row=dict(version=1,done=True,base=28,start=clock.w-185,
+           confirmed=clock.w-180,return_requested=clock.w-108,
+           return_ack=clock.w-106,restored=clock.w-94.5,
+           ended=int(clock.w-94.5),room=21.2,
+           return_reason='room_drop',result='base_confirmed')
+  row.update(changes)
+  fourth=prior[-1].with_name('.adaptive-ch-minus-one-shot-04.json')
+  fourth.write_text(json.dumps(row));return (*prior,fourth)
+ def test_sixth_rearms_after_exact_short_room_stop(self):
+  prior=self.fourth_room_stop();saved=[x.read_bytes() for x in prior]
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'06')
+  self.start()
+  self.assertEqual(self.job.row['room_reference_at'],self.rt.g['_temp_primary']['intemp']['ts'])
+  self.assertEqual([x.read_bytes() for x in prior],saved)
+ def test_sixth_rejects_stale_room_reference_then_new_event(self):
+  self.fourth_room_stop();self.job=self.make();self.job.born=clock.t-1000
+  self.rt.g['_temp_primary']['intemp']['ts']=self.job.room_reference_after-1
+  self.s.hz=self.s.requested_hz=0;self.advance()
+  self.s.hz=self.s.requested_hz=40
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[]);self.assertEqual(self.job.reason,'await_updated_room_reference')
+  self.room=20.9;self.rt.g['_temp_primary']['intemp']['ts']=clock.w
+  for _ in range(63):self.advance()
+  self.assertEqual(self.commands,[29]);self.assertEqual(self.job.row['room'],20.9)
+ def test_sixth_early_drop_still_immediate_and_no_retry(self):
+  self.fourth_room_stop();self.job=self.make();self.start()
+  self.room=20.3;self.advance()
+  self.assertEqual(self.commands,[29,30]);self.advance(13)
+  self.assertEqual(self.job.row['return_reason'],'room_drop')
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'06')
+  self.assertEqual(self.job.state,'done')
+ def test_sixth_no_repeat_without_ack(self):
+  self.fourth_room_stop(return_ack=None);self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'04')
+ def test_sixth_no_repeat_for_unknown_return(self):
+  self.fourth_room_stop(return_reason='heater_or_airwell');self.job=self.make()
+  self.assertEqual(self.job.path.stem[-2:],'04')
+ def test_sixth_no_repeat_for_long_room_drop(self):
+  self.fourth_room_stop(start=clock.w-500,confirmed=clock.w-495)
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'04')
+ def test_sixth_recovery_preserves_previous_journals(self):
+  prior=self.fourth_room_stop();saved=[x.read_bytes() for x in prior]
+  self.job=self.make();self.start()
+  self.job=self.make();self.assertEqual(self.job.state,'return')
+  self.advance();self.advance(13)
+  self.assertEqual(self.commands,[29,30]);self.assertEqual(self.job.state,'done')
+  self.assertEqual([x.read_bytes() for x in prior],saved)
+ def test_sixth_does_not_override_existing_fifth(self):
+  prior=self.fourth_room_stop()
+  fifth=prior[-1].with_name('.adaptive-ch-minus-one-shot-05.json')
+  fifth.write_bytes(prior[-1].read_bytes())
+  self.job=self.make();self.assertEqual(self.job.path.stem[-2:],'05')
+ def test_sixth_fresh_floor_unchanged(self):
+  self.fourth_room_stop();self.job=self.make();self.room=19.9
+  self.advance();self.assertEqual(self.job.reason,'room_trend_or_margin')
+  self.assertEqual(self.commands,[])
+
 if __name__=='__main__':unittest.main(verbosity=2)
