@@ -180,6 +180,8 @@ class Tests(unittest.TestCase):
   self.job.state='expired';pos=self.positive();self.assertTrue(pos.minus_clear())
  def test_plus_ignores_minus_gate_when_recovering(self):
   pos=self.positive();pos.save(dict(version=1,base=30,start=clock.w-100,done=False));pos.change('return','recovered')
+  self.rt.curve_settings=lambda:{'mode':'manual','points':[30]};self.rt.g['hcman']=[30];self.rt.frames_lock=threading.Lock();self.rt.frames={'R141':(clock.t,[0,0,0,0])}
+  ns['_ac03_points']=lambda points:tuple(points);ns['_ac03_raw_band']=lambda outside:0
   self.s.target=31;pos.step(clock.t,clock.w)
   self.assertEqual(self.commands,[30])
  def test_missing_minus_blocks_positive(self):
