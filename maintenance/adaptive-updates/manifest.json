@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Explicit sixth minus trial after early room-drop return; require newer verified room reference, retain immediate comfort safety",
-  "main_sha256": "00f40dce91be88687d715845d1ececf1e72e3c83dce682ffa8761366db34fa86",
+  "description": "Bounded positive comparison after minus terminal; valid held sensor, 21.5 C cap, 0.3 K rise return, heater and Airwell guards",
+  "main_sha256": "d644ae13a9e4fb2579d2a95fd8354ea44eede4a4a1a313b242b8ba1e1c8139c6",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "b1565809fe9b4493d3500996e7ad46b03519402fc8202482e1c3aadf9bb0b985",
-      "new_sha256": "5151b44b9b1742d822bf635eecba4a35c22b9136a9a4a3def76b975ae465c9fe"
+      "old_sha256": "5151b44b9b1742d822bf635eecba4a35c22b9136a9a4a3def76b975ae465c9fe",
+      "new_sha256": "b8e7b4501665755452a1b9828eedd88c0999bcf3e93749939be24125e4e29d2c"
     }
   ]
 }
