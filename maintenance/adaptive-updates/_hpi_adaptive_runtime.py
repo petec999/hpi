@@ -4058,6 +4058,19 @@ class _LocalCHMinus(_LocalCHLease):
         elif self.path == third and third.is_file() and not third.is_symlink():
             if self.retry_match(json.loads(third.read_text())):
                 self.path = fourth
+        # Explicit sixth trial after an early comfort-stop with a proven
+        # return; preserve every historical record and do not weaken the
+        # live room-drop guard. Require a real observation newer than the
+        # prior trial's confirmation before assigning a new reference.
+        sixth = third.with_name('.adaptive-ch-minus-one-shot-06.json')
+        self.room_reference_after = None
+        if sixth.exists() or sixth.is_symlink():
+            self.path = sixth
+        elif self.path == fourth and fourth.is_file() and not fourth.is_symlink():
+            record = json.loads(fourth.read_text())
+            if self.retry_room_stop(record):
+                self.path = sixth
+                self.room_reference_after = record['confirmed']
         self.since = self.context = self.prev = None
         self.born = time.monotonic()
         self.until = self.sent = self.next_try = 0
@@ -4097,6 +4110,21 @@ class _LocalCHMinus(_LocalCHLease):
                 and row['start'] <= row['confirmed'] <= row['ended']
                 and 0 <= row['ended']-row['start'] < 300)
 
+    @staticmethod
+    def retry_room_stop(row):
+        return (row.get('version') == 1 and row.get('done') is True
+                and type(row.get('base')) is int and 28 <= row['base'] <= 34
+                and row.get('result') == 'base_confirmed'
+                and row.get('return_reason') == 'room_drop'
+                and all(_ac03_num(row.get(k)) for k in
+                        ('start','confirmed','return_requested','return_ack',
+                         'restored','ended','room'))
+                and 20 <= row['room'] <= 30
+                and row['start'] <= row['confirmed'] <= row['return_requested']
+                <= row['return_ack'] <= row['restored']
+                and row['return_ack'] <= row['ended'] <= row['restored']
+                and 0 <= row['return_requested']-row['confirmed'] < 180)
+
     def rearm_after_match(self, now):
         fifth=self.path.with_name('.adaptive-ch-minus-one-shot-05.json')
         if fifth.exists() or fifth.is_symlink():
@@ -4116,7 +4144,9 @@ class _LocalCHMinus(_LocalCHLease):
                     confirmed=self.row.get('confirmed'), restored=self.row.get('restored'),
                     return_requested=self.row.get('return_requested'), return_ack=self.row.get('return_ack'),
                     return_reason=self.row.get('return_reason'), result=self.row.get('result'),
-                    ended=self.row.get('ended'), room_start=self.row.get('room'))
+                    ended=self.row.get('ended'), room_start=self.row.get('room'),
+                    room_reference_after=self.room_reference_after,
+                    room_reference_at=self.row.get('room_reference_at'))
 
     def notify(self):
         now=time.monotonic()
@@ -4246,6 +4276,10 @@ class _LocalCHMinus(_LocalCHLease):
         if starting:
             if not self.room_qualified(room):
                 return 'room_trend_or_margin'
+            if self.room_reference_after is not None and (
+                    self.room_previous is None
+                    or self.room_previous[0] <= self.room_reference_after):
+                return 'await_updated_room_reference'
             if self.cycle_start is None or not 0<=now-self.cycle_start<=900:
                 return 'wait_natural_start'
         elif room<20 or room<=self.row['room']-.299:
@@ -4314,12 +4348,19 @@ class _LocalCHMinus(_LocalCHLease):
             self.reason='qualifying'
             if now-self.since<180:
                 return
-            self.save(dict(version=1,base=base,start=wall,room=room,done=False))
+            row=dict(version=1,base=base,start=wall,room=room,done=False)
+            if self.room_reference_after is not None:
+                row['room_reference_at']=self.room_previous[0]
+            self.save(row)
             self.change('return','prepared')
             self.until=now+self.DURATION
             s2,b2,_=self.safe_sample(time.monotonic())
             now2=time.monotonic()
-            if b2!=base or s2.target!=base or self.guard(s2,b2,now2,time.time(),self.observed_room(time.time()),True) or now2-now>2:
+            room2=self.observed_room(time.time())
+            reference_changed=(self.room_reference_after is not None and
+                               (room2!=room or self.room_previous is None
+                                or self.room_previous[0]!=row['room_reference_at']))
+            if b2!=base or s2.target!=base or self.guard(s2,b2,now2,time.time(),room2,True) or reference_changed or now2-now>2:
                 self.finish('preflight_changed')
                 return
             if not self.path.is_file() or json.loads(self.path.read_text())!=self.row:
