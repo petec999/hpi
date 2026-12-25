@@ -370,6 +370,8 @@ class Runtime:
         self.frames={}
         self.control="legacy"
         self.resume_path=Path(learning_path).with_name(".adaptive-owner-v1") if learning_path else None
+        self._band6_after=time.monotonic()+210
+        self._band6_finished=False
         self.resume_requested=False
         self.resume_mode=None
         self.resume_error=None
@@ -1160,6 +1162,132 @@ class Runtime:
                 and 0<=time.monotonic()-stamp<=self.MAX_AGE
                 and 0<=time.monotonic()-idle_stamp<=self.MAX_AGE)
 
+    # Private installation is selected by an opaque digest of two completed
+    # local CH journals. No new remote action, credentials or profile data.
+    _BAND6_SITE = "653ccfa47c9e3829038baa0200d026e072cfc3a3e709de0d6df37dd697fe4c58"
+    _BAND6_MARK = ".adaptive-curve-band6-v1.json"
+    _BAND6_START = 1798210800  # 2026-12-25 15:00 UTC
+    _BAND6_END = 1798308000    # 2026-12-26 18:00 UTC, no late migration
+
+    def _band6_site_matches(self):
+        import hashlib
+        if not hasattr(self, "_ch_minus_lease") or not hasattr(self, "_ch_lease"):
+            return False
+        rows = (self._ch_minus_lease.report(), self._ch_lease.plus_report())
+        if any(r.get("state") != "done" or r.get("result") != "base_confirmed"
+               for r in rows):
+            return False
+        events = [[r.get(k) for k in ("started", "confirmed", "return_ack")] for r in rows]
+        if not all(_ac03_num(x) for row in events for x in row):
+            return False
+        data = json.dumps(events, separators=(",", ":")).encode("ascii")
+        return hashlib.sha256(data).hexdigest() == self._BAND6_SITE
+
+    def _band6_claim(self, wall):
+        # Durable exclusive claim before the transaction. An interrupted or
+        # failed attempt must never retry over an operator's later change.
+        marker = self.resume_path.with_name(self._BAND6_MARK)
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w") as out:
+            json.dump({"claimed_at": wall, "band": 10, "from": 29, "to": 28}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        directory = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return True
+
+    def _band6_once(self, goal):
+        # Called under the runtime lock after two distinct idle observations.
+        # Let the normal startup check and Auto resume complete first.
+        if self._band6_finished or time.monotonic() < self._band6_after:
+            return
+        try:
+            wall = time.time()
+            if wall >= self._BAND6_END:
+                self._band6_finished = True
+                return
+            if (wall < self._BAND6_START or self.resume_path is None
+                    or self.control != "auto" or self.resume_requested or self.resume_error
+                    or self.fault is not None or self.pending is not None
+                    or self.ready_log_count < 3 or not self._band6_site_matches()):
+                return
+            with self.serial_lock:
+                try:
+                    current, zone, curve, _ = self.snapshot()
+                except (ValueError, InactiveCircuit):
+                    return
+                if (not self.idle_snapshot_valid(current, zone, curve)
+                        or (current.mode, current.relay) != goal or self.g.get("newframe")
+                        or self.flag(self.raw("pdhw")) or current.target != curve
+                        or self.heater_view().get("state") is not False):
+                    return
+                expected = self.curve_settings()
+                outside = self.fresh_room_sensor("outtemp", wall)
+                if outside is None:
+                    return
+                band = _ac03_raw_band(outside)
+                matches = (expected and expected["mode"] == self.g.get("heatingcurve") == "manual"
+                           and _AC03_BOUNDS[9:11] == (6, 8)
+                           and _ac03_points(expected["points"]) == tuple(map(float, self.g["hcman"]))
+                           and expected["points"][9] >= 29 and expected["points"][10] == 29
+                           and expected["points"][11] <= 28)
+                if matches and expected["points"][band] != curve:
+                    return
+                if not self._BAND6_START <= time.time() < self._BAND6_END:
+                    return
+                self._band6_finished = True
+                if not self._band6_claim(wall):
+                    return
+                if not matches:
+                    self.g["logging"].warning("CH_BAND6 skipped: changed curve")
+                    return
+                # The durable claim can block on slow storage. Recheck idle
+                # before changing the file. A lost window consumes the claim.
+                fresh, z, actual, _ = self.snapshot()
+                if (not self._BAND6_START <= time.time() < self._BAND6_END
+                        or not self.idle_snapshot_valid(fresh, z, actual)
+                        or (fresh.mode, fresh.relay) != goal or self.g.get("newframe")
+                        or self.flag(self.raw("pdhw")) or fresh.target != actual or actual != curve
+                        or self.heater_view().get("state") is not False):
+                    self.g["logging"].warning("CH_BAND6 skipped: changed idle condition")
+                    return
+                value = dict(expected, points=expected["points"][:])
+                value["points"][10] = 28.0
+                self.save_curve(value, expected, band6_once=True)
+        except Exception:
+            self._band6_finished = True
+            self.g["logging"].exception("CH_BAND6 stopped; check configuration before any retry")
+
+    @staticmethod
+    def _band6_edit(original, before, expected, value):
+        # Keep the original text, other keys, comments and other 13 tokens.
+        import re
+        points = expected["points"][:]
+        if expected["mode"] != "manual" or points[10] != 29:
+            raise SelectionBlocked("CH_BAND6 precondition failed")
+        points[10] = 28.0
+        if value != dict(expected, points=points):
+            raise SelectionBlocked("CH_BAND6 unexpected change")
+        raw = before["hcman"]
+        if "\n" in raw or "\r" in raw:
+            raise SelectionBlocked("CH_BAND6 multiline value")
+        fields = raw.split(",")
+        if len(fields) != 14 or list(map(float, fields)) != expected["points"]:
+            raise SelectionBlocked("CH_BAND6 ambiguous curve")
+        fields[10] = fields[10].replace(fields[10].strip(), "28.0", 1)
+        new = ",".join(fields)
+        expr = r"(?im)^([ \t]*hcman[ \t]*[=:][ \t]*)" + re.escape(raw) + r"(?=[ \t]*\r?$)"
+        text, count = re.subn(expr, lambda match: match[1] + new, original.decode("utf-8"))
+        if count != 1:
+            raise SelectionBlocked("CH_BAND6 missing or duplicated key")
+        return text.encode("utf-8"), {"hcman": new}
+
     def prepare_idle(self,s,zone,curve):
         # Only called in Auto/Shadow, before the normal running policy.
         # Two distinct consecutive stopped samples; one output per command.
@@ -1181,6 +1309,8 @@ class Runtime:
         label=mode.capitalize()+(" + FLimit" if relay else " / FLimit OFF")
         reason="Postój sprężarki – przygotowanie "+label
         if (s.mode,s.relay)==goal:
+            if self.control=="auto" and previous is not None and 0<frame-previous<=self.MAX_AGE:
+                self._band6_once(goal)
             reason="Postój sprężarki – "+label+" gotowe do startu"
         elif previous is None or not 0<frame-previous<=self.MAX_AGE:
             reason="Postój sprężarki – potwierdzanie postoju przed przygotowaniem"
@@ -2247,7 +2377,7 @@ class Runtime:
         except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
             return None
 
-    def save_curve(self,value,expected,path="/opt/config.ini"):
+    def save_curve(self,value,expected,path="/opt/config.ini",*,band6_once=False):
         # Same config keys and reload path as Stable. Atomic replacement, not a
         # series of partially applied writes. No change to unrelated settings.
         import configparser
@@ -2289,14 +2419,24 @@ class Runtime:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
             import io
-            disk["SETTINGS"].update(changes)
-            buffer=io.StringIO()
-            disk.write(buffer)
-            updated=buffer.getvalue().encode("utf-8")
+            if band6_once:
+                updated,changes=self._band6_edit(original,before,expected,value)
+                audit=configparser.ConfigParser(interpolation=None)
+                audit.read_string(updated.decode("utf-8"))
+                if audit["SETTINGS"].get("hcman")!=changes["hcman"]:
+                    raise SelectionBlocked("CH_BAND6 disk check failed")
+            else:
+                disk["SETTINGS"].update(changes)
+                buffer=io.StringIO()
+                disk.write(buffer)
+                updated=buffer.getvalue().encode("utf-8")
             replace_config(updated,original)
             try:
                 live.update(changes)
                 self.g["loadconfig"]()
+                if band6_once and (target.read_bytes()!=updated or self.g.get("heatingcurve")!="manual"
+                                   or list(map(float,self.g["hcman"]))!=value["points"]):
+                    raise RuntimeError("CH_BAND6 runtime readback mismatch")
                 if self.curve_settings()!=value:
                     raise RuntimeError("curve configuration readback mismatch")
             except Exception:
@@ -2314,7 +2454,8 @@ class Runtime:
             # Core scheduled calculation applies new settings with native guards.
             # Do not force a write during defrost/DHW or an unconfirmed transition.
             self.energy.note_curve(value, time.time())
-            self.g["logging"].info("Heating curve settings saved from WWW v2")
+            self.g["logging"].info("CH_BAND6 saved: [6,8) C 29 -> 28" if band6_once else
+                                   "Heating curve settings saved from WWW v2")
 
     def fresh_room_sensor(self,key,wall):
         # Primary timestamp comes from the actual successful sensor read, not UI status age.
