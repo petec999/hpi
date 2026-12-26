@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Handle missing Recorder series in historical training without imputing values. Reject incomplete live blocks. No change to controls or to the curve.",
-  "main_sha256": "2d544aed51fa29121f6363a77b79d432e131b29a0af378a7bfccd9c4ae8fe41f",
+  "description": "Add read-only v10 shadow observer for compressor rises and off-time forecasts. Keep v9 control, limits and curve unchanged.",
+  "main_sha256": "38fb47fc4b824005a7ef5bb944c102c49c03033e5ee3ba98f6b758ff7c16cdde",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "8cd6d5044e237a9c52a32ff33dc5f748995bea4860e69308b6875871730e138f",
-      "new_sha256": "f3d33b7e5e1526b706193959c8507e6f8406592ac73098a66afd4b222e654beb"
+      "old_sha256": "f3d33b7e5e1526b706193959c8507e6f8406592ac73098a66afd4b222e654beb",
+      "new_sha256": "f8f9dd189ce7ecf3865e32dcee742179c861de8a4c016e1b03a41846804c2534"
     }
   ]
 }

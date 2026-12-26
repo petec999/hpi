@@ -2049,6 +2049,7 @@ class Runtime:
             _local_ch_start(self)
             _local_ch_minus_start(self)
             _h9_start(self)
+            _h10_start(self)
             try:
                 _nfw_start(self)
             except Exception:
@@ -5253,7 +5254,9 @@ class _H9Pilot(_LocalCHLease):
                 self.fit_state='loading'
                 if weights is None or end-lib.utc(weights['trained_through'])>=6*lib.HOUR:
                     self.fit_state='refitting'
-                    weights=_h9_train(lib,_h9_history(self.rt,lib,end),end)
+                    history=_h9_history(self.rt,lib,end)
+                    weights=_h9_train(lib,history,end)
+                    self._h10_history=(epoch,history)
                     self.pairs=weights['samples']
                 self.fit_state='verifying'
                 try:
@@ -5532,6 +5535,361 @@ def _h9_start(rt):
 
 def _h9_report(rt):
     try:
-        return rt._h9_pilot.status()
+        return dict(rt._h9_pilot.status(),**getattr(rt,"_h10_snapshot",{}))
     except Exception:
         return dict(state='unavailable')
+
+
+# Independent v10 observer. No lease, control callbacks, config writes or bus access.
+def _h10_lib():
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    import bisect
+    IDS=['sensor.haierpi_compressor_fact','sensor.haier_history_twi','sensor.haier_history_two',
+         'sensor.haierpi_heating_curve_value','sensor.haierpi_outside_temperature',
+         'binary_sensor.haierpi_defrost','binary_sensor.haierpi_dhw_heating_active',
+         'binary_sensor.haierpi_flimiton','select.haierpi_preset','sensor.haierpi_active_error']
+    M=60000
+    H=60*M
+    Z=timezone.utc
+    def ms(s):
+        v=datetime.fromisoformat(s)
+        if v.tzinfo is None: raise ValueError('UTC offset required')
+        return round(v.timestamp()*1000)
+    def iso(t):return datetime.fromtimestamp(t/1000,Z).isoformat(timespec='milliseconds')
+    def num(v):return type(v) in (float,int) and math.isfinite(v)
+    class Span:
+        def __init__(self,items):
+            self.rows=[]
+            for a,b,v in items:
+                if b<=a or (self.rows and self.rows[-1][1]>a): raise ValueError('bad intervals')
+                if self.rows and self.rows[-1][1:]==[a,v]:self.rows[-1][1]=b
+                else:self.rows.append([a,b,v])
+            self.keys=[x[0] for x in self.rows]
+        def at(self,t):
+            i=bisect.bisect_right(self.keys,t)-1
+            if i>=0 and self.rows[i][1]>t:return self.rows[i][2]
+            return None
+        def cut(self,a,b):
+            i=max(0,bisect.bisect_right(self.keys,a)-1)
+            rr=[(max(a,u),min(b,v),x) for u,v,x in self.rows[i:bisect.bisect_left(self.keys,b)] if v>a]
+            if b<=a or sum(v-u for u,v,x in rr)!=b-a:raise ValueError('gap')
+            return rr
+        def numeric(self,a,b):
+            r=self.cut(a,b)
+            if not all(num(x) for u,v,x in r):raise ValueError('missing reading')
+            return r
+        def const(self,a,b,x):return all(v==x for _,_,v in self.cut(a,b))
+    class Trace:
+        def __init__(self,source):
+            self.s=[Span(seq) for seq in source]
+            self.hz,self.wi,self.wo,self.curve,self.out,*self.flags=self.s
+            if len(self.flags)!=5:raise ValueError('missing flags')
+        def mode(self,a,b):
+            return all(s.const(a,b,x) for s,x in zip(self.flags,['off','off','on','quiet','0']))
+        def boosts(self,lo,hi):
+            # only first 40 after 20; no carried state across a missing reading or a stop
+            ready=None;prev=None
+            for a,b,f in self.hz.rows:
+                if a>=hi:break
+                if prev!=a or not num(f) or f<=0:ready=None
+                prev=b
+                if f==20:ready=min(b,hi)
+                if f==40 and ready is not None:
+                    if a>=lo and ready>=lo:yield a,ready
+                    ready=None
+        def pulse(self,t,up):
+            # No samples after first reported 40 Hz.
+            if not (0<=t-up<=2*M and self.hz.at(up-1)==20 and self.hz.at(t)==40):
+                raise ValueError('invalid edge')
+            c=self.curve.at(t)
+            if not self.mode(up-1,t+1) or not self.curve.const(up-1,t+1,c):raise ValueError('mode')
+            wi,wo=self.wi.at(t),self.wo.at(t)
+            if not all(num(x) for x in (c,wi,wo)):raise ValueError('water')
+            for s in (self.wi,self.wo,self.hz):s.numeric(t-3*M,t+1)
+            return dict(two_gap=wo-c,twi_gap=wi-c,return_rise=wi-self.wi.at(t-3*M),
+                        supply_rise=wo-self.wo.at(t-3*M),ramp_s=(t-up)/1000)
+        def label(self,t):
+            # Post-event states are used only for labels and censoring.
+            end=t+5*M
+            for a,b,f in self.hz.cut(t,end):
+                if not num(f):raise ValueError('censored')
+                if f==0:end=a+1;break
+            if not self.mode(t,end) or not self.curve.const(t,end,self.curve.at(t)):
+                raise ValueError('changed mode')
+            return int(self.hz.at(end-1)==0)
+        def duty(self,a,b):
+            rr=self.hz.numeric(a,b)
+            if any(f<0 for _,_,f in rr):raise ValueError('bad Hz')
+            minutes=sum(v-u for u,v,f in rr if f==0)/M
+            stops=sum(f==0 and i>0 and rr[i-1][2]>0 for i,(u,v,f) in enumerate(rr))
+            if rr[0][2]==0 and num(self.hz.at(a-1)) and self.hz.at(a-1)>0:stops+=1
+            return minutes,stops
+        def six(self,t):
+            start=t-6*H
+            for s in self.s[:5]:s.numeric(start,t)
+            if not all(self.flags[i].const(start,t,x) for i,x in [(0,'off'),(1,'off'),(4,'0')]):
+                raise ValueError('defrost, DHW, error or gap')
+            off,n=self.duty(start,t)
+            recent,_=self.duty(t-H,t)
+            c=self.curve.at(t-1)
+            pulses=[]
+            for a,up in self.boosts(start,t):
+                if a<start+3*M:continue
+                try:pulses.append((a,self.pulse(a,up)))
+                except ValueError:continue
+            f=self.hz.at(t-1)
+            return dict(off=off,stops=n,recent_off=recent,boosts=len(pulses),
+              loaded=sum(x['two_gap']>=3.5 for a,x in pulses),
+              water_gap=self.wi.at(t-1)-c,flow_gap=self.wo.at(t-1)-c,
+              return_trend=self.wi.at(t-1)-self.wi.at(t-15*M),running=float(f>0),
+              recent_load=sum(max(0,x['two_gap']-3)*math.exp((a-t)/(20*M)) for a,x in pulses))
+    def score(model,x):
+        val=model['bias']+sum(x[k]*v for k,v in model['coefficients'].items())
+        if not math.isfinite(val):raise ValueError('bad value')
+        return 1/(1+math.exp(-max(-50,min(50,val)))) if model['logit'] else val
+    def predict_stop(trace,t,up,weights):
+        if t<weights['cutoff']:raise ValueError('weights from future')
+        x=trace.pulse(t,up)
+        return dict(at=iso(t),p_stop_5m=score(weights['stop'],x),features=x,
+                    oil_return='unknown',write_authorized=False)
+    def enrich(base,trace,weights):
+        out=dict(base,model='v10-shadow',write_authorized=False)
+        if base['status']!='shadow' or base.get('heat_kwh') is None:
+            out.update(pulse_status='base_excluded');return out
+        t=ms(base['start'])
+        if t<weights['cutoff']:raise ValueError('weights from future')
+        try:x=trace.six(t)
+        except ValueError as ex:
+            out.update(pulse_status='v9_only',reason_v10=str(ex));return out
+        x.update(weather=base['outdoor_forecast_C'],v9=base['heat_kwh'])
+        delta=max(-1.5,min(1.5,score(weights['residual'],x)))
+        candidate=max(0,x['v9']+delta)
+        out.update(pulse_status='shadow',features_v10=x,v9_kwh=x['v9'],experimental_kwh=candidate,
+                   off_minutes=max(0,min(360,score(weights['off'],x))),
+                   expected_stops=max(0,score(weights['count'],x)))
+        # Energy adjustment is evaluated separately and never used by the controller.
+        return out
+    return SimpleNamespace(**locals())
+
+def _h10_fit(rows,keys,y,alpha):
+    """Standardised ridge or logistic regression, unpenalised intercept."""
+    n=len(rows)
+    means=[sum(r[k] for r in rows)/n for k in keys]
+    sd=[math.sqrt(sum((r[k]-m)**2 for r in rows)/n) for k,m in zip(keys,means)]
+    sd=[v if v>=1e-6 else 1. for v in sd]
+    logit=y=='stop'
+    data=[([1.]+[(r[k]-m)/s for k,m,s in zip(keys,means,sd)],r[y]) for r in rows]
+    size=len(keys)+1
+    beta=[0.]*size
+    for _ in range(20):
+        matrix=[[0.]*(size+1) for i in beta]
+        for x,target in data:
+            value=sum(b*v for b,v in zip(beta,x))
+            pred=1/(1+math.exp(-max(-50,min(50,value)))) if logit else value
+            weight=pred*(1-pred) if logit else 1.
+            for i,row in enumerate(matrix):
+                for j,u in enumerate(x):
+                    row[j]+=x[i]*u*weight
+                row[-1]+=x[i]*(target-pred)
+        for i in range(1,size):
+            matrix[i][i]+=alpha
+            matrix[i][-1]-=alpha*beta[i]
+        for i,row in enumerate(matrix):
+            if row[i]<1e-10:raise ValueError('singular')
+            matrix[i]=[x/row[i] for x in row]
+            for j,line in enumerate(matrix):
+                if i!=j:matrix[j]=[x-line[i]*z for x,z in zip(line,matrix[i])]
+        delta=[line[-1] for line in matrix]
+        beta=[a+b for a,b in zip(beta,delta)]
+        if not logit or max(map(abs,delta))<1e-7:break
+    else:raise ValueError('no convergence')
+    if not all(map(math.isfinite,beta)):raise ValueError('invalid fit')
+    coef=[v/s for v,s in zip(beta[1:],sd)]
+    return dict(bias=beta[0]-sum(v*m for v,m in zip(coef,means)),
+                coefficients=dict(zip(keys,coef)),logit=logit,n=n)
+
+def _h10_read(rt,lib,p,lo,hi):
+    """Bounded, non-truncated Recorder history. Millisecond precision, end exclusive."""
+    root,headers=rt._indoor_event._minus_ha_probe
+    body=dict(entity_id=p.IDS,start_time=lib.utc(lo/1000).isoformat(),
+              end_time=lib.utc(hi/1000).isoformat(),allow_truncation=False)
+    with rt.g['requests'].post(root+'/api/services/recorder/get_history?return_response',
+            headers=headers,json=body,timeout=(3,12),allow_redirects=False) as res:
+        res.raise_for_status()
+        data=res.json()['service_response']
+    if data.get('truncated'):raise ValueError('truncated')
+    result=[]
+    for i,k in enumerate(p.IDS):
+        seq=[]
+        for r in data['history'][k]:
+            a,b=[round(lib.utc(r[key]).timestamp()*1000) for key in ('start','end')]
+            if a==b:continue
+            if not lo<=a<b<=hi:raise ValueError('bad bounds')
+            val=r['state']
+            if i<5:
+                val=None if val in (None,'unknown','unavailable') else float(val)
+                if not p.num(val):val=None
+            seq.append([a,b,val])
+        if len(seq)>2000:raise ValueError('oversize')
+        p.Span(seq)
+        result.append(seq)
+    return result
+
+def _h10_trace(rt,lib,p,lo,hi,training=False):
+    data=[[] for _ in p.IDS]
+    missed=0
+    while lo<hi:
+        end=min(lo+2*p.H,hi)
+        try:
+            block=_h10_read(rt,lib,p,lo,end)
+        except Exception:
+            if not training:raise
+            missed+=1
+            if missed>12:raise
+        else:
+            for seq,part in zip(data,block):seq.extend(part)
+        lo=end
+        if lo<hi:time.sleep(.25)
+    return p.Trace(data),missed
+
+def _h10_train(lib,p,history,tr,cut):
+    """Replay only settled labels. Use an extra two-hour washout after excluded hours."""
+    H=p.H
+    clean={round(t.timestamp()*1000):r for t,r in history.items()
+           if r['electric']>0 and 0<=r['airwell']<.04 and round(t.timestamp()*1000)+H<=cut}
+    def covered(a,b):
+        return all(t in clean for t in range(a//H*H-2*H,b,H))
+    rows=[]
+    for t,up in tr.boosts(cut-9*24*H,cut):
+        if t+5*p.M>cut or not covered(t-3*p.M,t+5*p.M):continue
+        try:rows.append(dict(stop=tr.label(t),**tr.pulse(t,up)))
+        except ValueError:continue
+    if len(rows)<40 or len({r['stop'] for r in rows})<2:raise ValueError('few_pulses')
+    weights=dict(cutoff=cut,stop=_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.))
+    samples=[]
+    baseline=None
+    for t in range(cut-9*24*H+6*H,cut-5*H,H):
+        if not covered(t-6*H,t+6*H):continue
+        try:
+            x=tr.six(t)
+            off,count=tr.duty(t,t+6*H)
+            if not all(tr.flags[i].const(t,t+6*H,s) for i,s in [(0,'off'),(1,'off'),(4,'0')]):continue
+            when=lib.utc(t/1000)
+            if baseline is None or t-refit>=24*H:
+                baseline=_h9_train(lib,history,when)
+                refit=t
+            last=[sum((b-a)*v for a,b,v in s.numeric(t-5*p.M,t))/(5*p.M)
+                  for s in (tr.wi,tr.curve,tr.hz)]
+            # Historical table versions in this campaign. Skip transition hour.
+            if lib.utc('2026-12-25T15:00:00Z')<=when<lib.utc('2026-12-25T17:00:00Z'):continue
+            table=lib.OLD if when<lib.utc('2026-12-25T15:00:00Z') else lib.CURRENT
+            pred=lib.predict(when,[clean[u] for u in range(t-6*H,t,H)],last,baseline,table=table)
+            if pred['status']!='shadow':continue
+            q=pred['heat_kwh']
+            samples.append(dict(x,weather=pred['outdoor_forecast_C'],v9=q,
+                residual=sum(clean[u]['heat'] for u in range(t,t+6*H,H))-q,
+                actual_off=off,actual_count=count))
+        except (ValueError,KeyError,ArithmeticError):continue
+    keys='off stops recent_off boosts loaded water_gap flow_gap return_trend running recent_load weather v9'.split()
+    if len(samples)>=12:
+        weights.update(residual=_h10_fit(samples,keys[:-1],'residual',100.),
+                       off=_h10_fit(samples,keys,'actual_off',25.),
+                       count=_h10_fit(samples,keys,'actual_count',25.))
+    weights['windows']=len(samples)
+    return weights
+
+class _H10Shadow:
+    def __init__(self,rt):
+        self.rt=rt
+        self.weights=None
+        self.last=0
+        self.summary={}
+        self.next_fit=0
+        self.next_forecast=0
+        self.publish(fit='waiting_v9',mode='shadow',write_authorized=False)
+
+    def publish(self,**kw):
+        self.summary.update(kw)
+        snap={'v10_'+k:v for k,v in self.summary.items()}
+        if getattr(self.rt,'_h10_snapshot',None)!=snap:
+            self.rt._h10_snapshot=snap
+            try:self.rt.g['logging'].info('ADAPTIVE_V10 %s',json.dumps(snap,allow_nan=False))
+            except Exception:pass
+
+    def step(self,lib,p):
+        rt=self.rt
+        pilot=rt._h9_pilot
+        shared=getattr(pilot,'_h10_history',None)
+        if not shared:return
+        epoch,history=shared
+        now=time.time()
+        if now>=self.next_fit and (not self.weights or epoch*1000-self.weights['cutoff']>=24*p.H):
+            self.next_fit=now+3600
+            self.publish(fit='training')
+            try:
+                cut=epoch*1000
+                trace,missing=_h10_trace(rt,lib,p,cut-9*24*p.H,cut,True)
+                w=_h10_train(lib,p,history,trace,cut)
+                self.weights=w
+                self.publish(fit='ready' if 'off' in w else 'pulse_only',cutoff=epoch,
+                             pulses=w['stop']['n'],windows=w['windows'],skipped_blocks=missing)
+            except Exception as exc:
+                self.publish(fit='fit_error_'+type(exc).__name__)
+        w=self.weights
+        now=int(time.time())
+        if not w or not 0<=now*1000-w['cutoff']<48*p.H:
+            self.publish(status='no_recent_fit',forecast=None)
+            return
+        hour=now//3600*3600
+        f=pilot.forecast
+        if not f or f['start']!=hour or f['status']!='shadow' or pilot.fit_state!='shadow':
+            self.publish(status='base_'+pilot.fit_state,forecast=None)
+        elif 'off' not in w:
+            self.publish(status='few_windows',forecast=None)
+        elif (self.summary.get('forecast') or {}).get('start')!=hour and now>=self.next_forecast:
+            self.next_forecast=now+300
+            try:
+                tr,_=_h10_trace(rt,lib,p,hour*1000-6*p.H-p.M,hour*1000)
+                base=dict(status='shadow',start=lib.utc(hour).isoformat(),heat_kwh=f['q'],
+                          outdoor_forecast_C=f['mean_out'])
+                out=p.enrich(base,tr,w)
+                forecast=None
+                if out['pulse_status']=='shadow':
+                    forecast=dict(start=hour,issued=int(time.time()),**{k:round(out[k],4) for k in
+                                  ('off_minutes','expected_stops','experimental_kwh','v9_kwh')})
+                self.publish(status=out['pulse_status'],forecast=forecast)
+            except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None)
+        # Allow Recorder to settle. Report issue time so late observations are identifiable.
+        hi=(int(time.time())-8)*1000
+        lo=hi-12*p.M
+        tr=_h10_trace(rt,lib,p,lo,hi)[0]
+        tr.hz.numeric(hi-p.M,hi)
+        for t,up in tr.boosts(lo,hi):
+            if t<=self.last or t<max(w['cutoff'],lo+3*p.M):continue
+            try:event=p.predict_stop(tr,t,up,w)
+            except ValueError:continue
+            issued=time.time()
+            self.last=t
+            self.publish(pulse=dict(at=t/1000,issued=int(issued),p_stop_5m=round(event['p_stop_5m'],4),
+                                    delayed=issued>=t/1000+300 or any(v==0 for a,b,v in tr.hz.cut(t,hi))))
+        self.publish(detector='ready')
+
+    def run(self):
+        while True:
+            try:
+                lib=_h9_library(self.rt.g['config']['HOMEASSISTANT']['insidesensor'])
+                self.step(lib,_h10_lib())
+                time.sleep(30 if self.weights else 10)
+            except Exception as exc:
+                self.publish(detector='read_error_'+type(exc).__name__)
+                time.sleep(120)
+
+def _h10_start(rt):
+    if getattr(rt,'_h10_started',False):return
+    rt._h10_started=True
+    try:
+        job=_H10Shadow(rt)
+        threading.Thread(target=job.run,name='Adaptive-shadow-v10',daemon=True).start()
+    except Exception:
+        rt._h10_snapshot=dict(v10_fit='startup_error')
