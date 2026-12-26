@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Local v9 rolling ridge forecast and bounded CH feedback pilot with guarded native return and audit. No permanent curve edits.",
-  "main_sha256": "6be40428b65d0e9f3bf0da20fc4448651d1ffacbd93a81927500433a4efada14",
+  "description": "Handle missing Recorder series in historical training without imputing values. Reject incomplete live blocks. No change to controls or to the curve.",
+  "main_sha256": "2d544aed51fa29121f6363a77b79d432e131b29a0af378a7bfccd9c4ae8fe41f",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "c70c79ed8c641e99c1f9a6bea8da2cba0995f5b5ad580d5187da66f4a624bccf",
-      "new_sha256": "8cd6d5044e237a9c52a32ff33dc5f748995bea4860e69308b6875871730e138f"
+      "old_sha256": "8cd6d5044e237a9c52a32ff33dc5f748995bea4860e69308b6875871730e138f",
+      "new_sha256": "f3d33b7e5e1526b706193959c8507e6f8406592ac73098a66afd4b222e654beb"
     }
   ]
 }

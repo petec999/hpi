@@ -5123,7 +5123,7 @@ def _h9_train(lib,hours,end):
                 energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
                 room=_h9_fit(examples,lib.ROOM,'change',40,672))
 
-def _h9_stats(rt,lib,lo,hi,period):
+def _h9_stats(rt,lib,lo,hi,period,*,historical=False):
     root,headers=rt._indoor_event._minus_ha_probe
     body=dict(start_time=lo.isoformat(),end_time=hi.isoformat(),statistic_ids=lib.IDS,
               period=period,types=['mean','min','max','state','change'])
@@ -5131,7 +5131,13 @@ def _h9_stats(rt,lib,lo,hi,period):
             headers=headers,json=body,timeout=(3,12),allow_redirects=False) as res:
         res.raise_for_status()
         stats=res.json()['service_response']['statistics']
-    return {k:[item for item in stats[k] if lo<=lib.utc(item['start'])<hi] for k in lib.IDS}
+    # Recorder can omit a whole series when a sensor has no history in a block.
+    # An empty series makes the existing validators reject only affected windows.
+    if not isinstance(stats,dict) or not any(k in stats for k in lib.IDS):
+        raise ValueError('no_statistics')
+    if not historical and any(not stats.get(k) for k in lib.IDS):
+        raise ValueError('incomplete_live_statistics')
+    return {k:[item for item in stats.get(k,[]) if lo<=lib.utc(item['start'])<hi] for k in lib.IDS}
 
 def _h9_live(rt,lib,end):
     payload={}
@@ -5150,7 +5156,7 @@ def _h9_history(rt,lib,end):
     for day in range(30):
         hi=end-day*24*lib.HOUR
         lo=hi-30*lib.HOUR
-        tab=_h9_stats(rt,lib,lo,hi,'hour')
+        tab=_h9_stats(rt,lib,lo,hi,'hour',historical=True)
         for j in range(24):
             close=hi-j*lib.HOUR
             try:
