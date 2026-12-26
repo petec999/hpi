@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Unify v9/v10 history and train earlier 20/35 Hz stop risks and conditional boost rhythm; preserve controller and journals.",
-  "main_sha256": "c6b84742b308c9676264009e08efc118f97d54df903a2fa227770c55bcc25d90",
+  "description": "Enable v10 decision support in sole v9 controller: joint downward authorization, fresh stop-risk veto, comfort and recovery guards, persistent learned outcomes.",
+  "main_sha256": "c4cdbdcca94e36562e9cf73f5847323b1a003bd05372da0905dcb4d345e51971",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "f8f9dd189ce7ecf3865e32dcee742179c861de8a4c016e1b03a41846804c2534",
-      "new_sha256": "081b6498fbac3d7c87fd3dd2a9019be9ffa129925bdd7b270f111eff989a481f"
+      "old_sha256": "081b6498fbac3d7c87fd3dd2a9019be9ffa129925bdd7b270f111eff989a481f",
+      "new_sha256": "f04f1293ddbcfc4d4dfeccb3c1f2bce92794633cb25a233e0e25fa0b98b77353"
     }
   ]
 }

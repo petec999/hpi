@@ -42,6 +42,12 @@ class Pilot(unittest.TestCase):
         self.j.forecast=dict(start=self.wall,issued=self.wall,q=13.,final=20.8,room=self.room,
                              status='shadow',table=self.points[:])
         self.j.fit_state='shadow'
+        self.rt._h10_snapshot=dict(v10_mode='decision_support',v10_fit='ready',
+            v10_archive='ready',v10_detector='ready',v10_cutoff=self.wall,
+            v10_status='shadow',
+            v10_modulation=dict(fit='ready'),
+            v10_forecast=dict(start=self.wall,base_issued=self.wall,issued=self.wall,
+                              experimental_kwh=13.,v9_kwh=13.,off_minutes=80.,expected_stops=2.))
         self.j.start_cycle=self.now
     def advance(self,seconds=3):
         self.now+=seconds

@@ -5245,6 +5245,66 @@ def _h9_outcome(rt,r):
         base['experimental_error_kwh']=round(combined['experimental_kwh']-r['actual_kwh'],5)
     return base
 
+def _h9_v10_decision(snapshot,f,sign,wall,cycle_origin):
+    """Bounded decision support. V9 remains the only actuator and safety owner.
+
+    V10 can authorize or veto a downward candidate on independent predictive
+    evidence. Missing/stale evidence cannot create a lower target. A comfort
+    recovery candidate already authorized by V9 is never blocked by the
+    experimental model. No V10 event alone can create a write.
+    """
+    decision=dict(mode='joint',at=wall,baseline_sign=sign,selected_sign=sign,
+                  status='v9_comfort' if sign>0 else 'waiting_v10')
+    if sign!= -1:return sign,decision
+    selected=0
+    decision['selected_sign']=0
+    if not isinstance(snapshot,dict):return selected,decision
+    now=snapshot.get('v10_cutoff')
+    if (snapshot.get('v10_mode')!='decision_support' or snapshot.get('v10_fit')!='ready'
+            or snapshot.get('v10_archive')!='ready' or snapshot.get('v10_detector')!='ready'
+            or not _ac03_num(now) or not 0<=wall-now<48*3600):
+        return selected,decision
+    # Short-risk estimates provide a conservative veto only. They are
+    # independent estimates of related events and must never be summed.
+    m=snapshot.get('v10_modulation') or {}
+    if not isinstance(m,dict):return selected,decision
+    if m.get('fit')!='ready':return selected,decision
+    for name,event,horizon,threshold,key in (
+            ('entry20',m.get('entry20'),480,.30,'risk'),
+            ('down35',m.get('down35'),600,.20,'risk'),
+            ('boost40',snapshot.get('v10_pulse'),300,.50,'p_stop_5m')):
+        if not isinstance(event,dict) or event.get('delayed') is not False:continue
+        origin,issued,risk=(event.get(k) for k in ('at','issued',key))
+        if (not all(_ac03_num(v) for v in (origin,issued,risk,cycle_origin))
+                or not max(now,cycle_origin)<=origin<=issued<=wall
+                or not 0<=issued-origin<65 or not 0<=wall-origin<horizon
+                or not 0<=risk<=1):continue
+        if risk>=threshold:
+            decision.update(status='stop_risk_veto',risk_source=name,risk=risk,event_at=origin)
+            return selected,decision
+    # Only the forecast issued from exactly the same V9 base is eligible.
+    extra=snapshot.get('v10_forecast')
+    if not isinstance(extra,dict) or snapshot.get('v10_status')!='shadow':return selected,decision
+    q=extra.get('experimental_kwh')
+    off=extra.get('off_minutes')
+    stops=extra.get('expected_stops')
+    v9q=extra.get('v9_kwh')
+    issued=extra.get('issued')
+    if (extra.get('start')!=f.get('start') or extra.get('base_issued')!=f.get('issued')
+            or not all(_ac03_num(v) for v in (q,off,stops,v9q,issued))
+            or not f['issued']-1<=issued<=wall or wall-issued>3900
+            or not 0<q<=36 or not 0<=off<=360 or not 0<=stops
+            or abs(v9q-f['q'])>.000051):
+        return selected,decision
+    decision.update(v10_kwh=q,off_minutes=off,expected_stops=stops,forecast_at=issued)
+    # The existing V9 maximum demand for a downward trial applies to both
+    # estimators; disagreement is a hold, never an extra or permanent change.
+    if q/6>2.9:
+        decision['status']='heat_disagreement'
+        return selected,decision
+    decision.update(status='joint_candidate',selected_sign=-1)
+    return -1,decision
+
 class _H9Pilot(_LocalCHLease):
     """Single writer of temporary CH adjustments, alongside the existing Auto owner."""
     DURATION=1800
@@ -5287,12 +5347,14 @@ class _H9Pilot(_LocalCHLease):
             self.reason='startup_recovery'
         self.disabled=bool(r.get('disabled'))
         self.outcome=None
+        self.decision=None
 
     def status(self):
         f=self.forecast or {}
         row=self.row
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
+                    decision=dict(mode='joint',owner='v9',v10_authorizes_down=True,last=self.decision),
                     merged_archive=self.archive,merged_imported=self.imported,
                     merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
                     final_room=f.get('final'),pairs=self.pairs,trials=len(row['trials']),
@@ -5308,6 +5370,7 @@ class _H9Pilot(_LocalCHLease):
         audit=[]
         path=self.path.with_name('.adaptive-v9-forecasts-1.json')
         imported=False
+        archived_trials=None
         while True:
             try:
                 if not imported:
@@ -5315,6 +5378,13 @@ class _H9Pilot(_LocalCHLease):
                     self.imported=len(audit)
                     imported=True
                     self.archive='ready'
+                # Preserve actual control responses, outside the serial lock.
+                # Idempotent event ledger; the journal keeps its original format.
+                trials=self.row.get('trials',[])
+                if trials!=archived_trials:
+                    _h9_ledger(self.rt,[('control_trial',int(r['start']*1000),r)
+                                         for r in trials if _ac03_num(r.get('start'))])
+                    archived_trials=list(trials)
                 now=time.time()
                 epoch=int(now//3600)*3600
                 if epoch==previous or now-epoch<360 or not hasattr(self.rt._indoor_event,'_minus_ha_probe'):
@@ -5417,7 +5487,9 @@ class _H9Pilot(_LocalCHLease):
         recent=[r for r in self.row['trials'] if r['sign']==sign and abs(r['base']-base)<=1 and 0<=wall-r['start']<86400]
         if any(r['reason']=='comfort' or r['duration']<300 for r in recent):
             return 0,'prior_adverse_response'
-        return sign,'candidate'
+        cycle_origin=wall-(time.monotonic()-self.start_cycle) if self.start_cycle is not None else None
+        sign,self.decision=_h9_v10_decision(getattr(self.rt,'_h10_snapshot',{}),f,sign,wall,cycle_origin)
+        return sign,('candidate' if sign else self.decision['status'])
 
     def guard(self,s,base,room,wall,now):
         r=self.rt
@@ -5451,7 +5523,7 @@ class _H9Pilot(_LocalCHLease):
                  duration=round(max(0,(row.get('triggered') or wall)-start)) if start else 0,
                  reason=row.get('cause',result),result=result,q=row.get('q'),final=row.get('final'),
                  ack=row.get('command_ack'),confirmed=start,return_ack=row.get('return_ack'),
-                 restored=wall if result=='base_confirmed' else None)
+                 restored=wall if result=='base_confirmed' else None,decision=row.get('decision'))
         stop=result not in ('base_confirmed','native_base','preflight_changed')
         self.save(dict(row,done=True,disabled=stop,ended=wall,restored=rec['restored'],
                        trials=(row['trials']+[rec])[-32:]))
@@ -5530,7 +5602,8 @@ class _H9Pilot(_LocalCHLease):
                 return
             f=self.forecast
             self.save(dict(version=1,since=self.row['since'],trials=self.row['trials'],done=False,
-                           start=wall,room=room,base=base,sign=sign,q=f['q'],final=f['final']))
+                           start=wall,room=room,base=base,sign=sign,q=f['q'],final=f['final'],
+                           decision=self.decision))
             self.change('return','prepared')
             self.retries=self.next_try=self.sent=0
             self.until=now+self.DURATION-15
@@ -5624,7 +5697,7 @@ def _h9_report(rt):
         return dict(state='unavailable')
 
 
-# Independent v10 observer. No lease, control callbacks, config writes or bus access.
+# Independent v10 learner and decision evidence. V9 owns the lease and every write.
 def _h10_lib():
     from types import SimpleNamespace
     from datetime import datetime, timezone
@@ -5999,7 +6072,7 @@ class _H10Shadow:
         self.next_forecast=0
         self.early_last={}
         self.early_pending={}
-        self.publish(fit='waiting_v9',mode='shadow',write_authorized=False)
+        self.publish(fit='waiting_v9',mode='decision_support',write_authorized=False)
 
     def publish(self,**kw):
         self.summary.update(kw)
