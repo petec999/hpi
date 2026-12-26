@@ -5176,6 +5176,75 @@ def _h9_history(rt,lib,end):
         time.sleep(.25)
     return valid
 
+# Shared local history for the two estimators. Only background workers access it.
+# The owner journal and the original rolling forecast file retain their old formats.
+def _h9_ledger(rt,items=(),lookup=None):
+    import sqlite3, zlib, hashlib, os
+    path=rt.resume_path.with_name('.adaptive-joined-1.sqlite3')
+    if any(Path(str(path)+suffix).is_symlink() for suffix in ('','-journal','-wal','-shm')):
+        raise ValueError('unsafe history path')
+    if not path.exists():
+        try:os.close(os.open(str(path),os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+        except FileExistsError:pass
+    if not path.is_file():raise ValueError('bad history path')
+    db=sqlite3.connect(str(path),timeout=4)
+    try:
+        with db:
+            db.execute('CREATE TABLE IF NOT EXISTS events('
+                       'id INTEGER PRIMARY KEY,kind TEXT NOT NULL,origin INTEGER NOT NULL,'
+                       'digest TEXT NOT NULL,body BLOB NOT NULL,UNIQUE(kind,origin,digest))')
+            for kind,origin,obj in items:
+                b=json.dumps(obj,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+                digest=hashlib.sha256(b).hexdigest()
+                db.execute('INSERT OR IGNORE INTO events(kind,origin,digest,body) VALUES(?,?,?,?)',
+                           (kind,int(origin),digest,zlib.compress(b,3)))
+            if lookup:
+                row=db.execute('SELECT digest,body FROM events WHERE kind=? AND origin=? ORDER BY id LIMIT 1',lookup).fetchone()
+                if row:
+                    b=zlib.decompress(row[1])
+                    if hashlib.sha256(b).hexdigest()!=row[0]:raise ValueError('corrupt event')
+                    return json.loads(b)
+    finally:
+        db.close()
+
+def _h9_import(rt,path):
+    """Preserve the complete pre-merge bytes before allowing any rolling updates."""
+    import base64
+    items=[]
+    rows=[]
+    for src,kind in ((path,'legacy_forecasts'),(path.with_name('.adaptive-v9-pilot-1.json'),'legacy_pilot')):
+        if src.is_symlink():raise ValueError('symlink')
+        if not src.exists():continue
+        if not src.is_file() or src.stat().st_size>1048576:raise ValueError('invalid legacy file')
+        data=src.read_bytes()
+        value=json.loads(data)
+        items.append((kind,0,base64.b64encode(data).decode('ascii')))
+        if src==path:
+            if not isinstance(value,list) or not all(isinstance(z,dict) and _ac03_num(z.get('start')) for z in value):
+                raise ValueError('invalid history')
+            rows=value
+            items.extend(('v9',z['start'],z) for z in rows)
+    _h9_ledger(rt,items)
+    return rows
+
+def _h9_join(f,extra):
+    if not f or f.get('status')!='shadow' or not _ac03_num(f.get('q')):return None
+    joined=dict(start=f['start'],issued=f['issued'],net_kwh=f['q'],mean_kw=round(f['q']/6,5),
+                final_room=f['final'],source='v9')
+    if (extra and extra.get('start')==f['start'] and extra.get('base_issued')==f['issued']
+            and abs(extra['v9_kwh']-f['q'])<=.000051):
+        joined.update(source='v9+v10',off_minutes=extra['off_minutes'],expected_stops=extra['expected_stops'],
+                      experimental_kwh=extra['experimental_kwh'],observer_issued=extra['issued'])
+    return joined
+
+def _h9_outcome(rt,r):
+    base={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
+    if r['actual_liw']>0:base['cop']=round(r['actual_kwh']/r['actual_liw'],4)
+    combined=_h9_ledger(rt,lookup=('joined',r['start']))
+    if combined and combined['issued']==r.get('issued'):
+        base['experimental_error_kwh']=round(combined['experimental_kwh']-r['actual_kwh'],5)
+    return base
+
 class _H9Pilot(_LocalCHLease):
     """Single writer of temporary CH adjustments, alongside the existing Auto owner."""
     DURATION=1800
@@ -5192,6 +5261,8 @@ class _H9Pilot(_LocalCHLease):
         self.forecast=None
         self.fit_state='warmup'
         self.pairs=0
+        self.archive='pending'
+        self.imported=None
         self.last_idle=self.start_cycle=None
         self.last_log=None
         self.last_stamp=-1
@@ -5222,6 +5293,8 @@ class _H9Pilot(_LocalCHLease):
         row=self.row
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
+                    merged_archive=self.archive,merged_imported=self.imported,
+                    merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
                     final_room=f.get('final'),pairs=self.pairs,trials=len(row['trials']),
                     sign=row.get('sign'),base=row.get('base'),confirmed=row.get('confirmed'),
                     return_ack=row.get('return_ack'),restored=row.get('restored'),
@@ -5234,16 +5307,14 @@ class _H9Pilot(_LocalCHLease):
         previous=None
         audit=[]
         path=self.path.with_name('.adaptive-v9-forecasts-1.json')
-        if path.is_file() and not path.is_symlink():
-            try:
-                if path.stat().st_size<262144:
-                    loaded=json.loads(path.read_text())
-                    if isinstance(loaded,list) and all(isinstance(z,dict) and _ac03_num(z.get('start')) for z in loaded):
-                        audit=loaded[-168:]
-            except Exception:
-                pass
+        imported=False
         while True:
             try:
+                if not imported:
+                    audit=_h9_import(self.rt,path)
+                    self.imported=len(audit)
+                    imported=True
+                    self.archive='ready'
                 now=time.time()
                 epoch=int(now//3600)*3600
                 if epoch==previous or now-epoch<360 or not hasattr(self.rt._indoor_event,'_minus_ha_probe'):
@@ -5255,7 +5326,11 @@ class _H9Pilot(_LocalCHLease):
                 if weights is None or end-lib.utc(weights['trained_through'])>=6*lib.HOUR:
                     self.fit_state='refitting'
                     history=_h9_history(self.rt,lib,end)
-                    weights=_h9_train(lib,history,end)
+                    candidate=_h9_train(lib,history,end)
+                    _h9_ledger(self.rt,[('v9_weights',epoch,candidate)]+
+                        [('hour',int(t.timestamp()),r) for t,r in history.items()])
+                    weights=candidate
+                    self.archive='ready'
                     self._h10_history=(epoch,history)
                     self.pairs=weights['samples']
                 self.fit_state='verifying'
@@ -5264,6 +5339,7 @@ class _H9Pilot(_LocalCHLease):
                 except ValueError as exc:
                     if str(exc)=='Zerowy pobór pompy lub możliwe dogrzewanie':
                         self.fit_state='excluded_lew_or_zero_liw'
+                        _h9_ledger(self.rt,[('excluded',epoch,self.fit_state)])
                         self.forecast=None
                         previous=epoch
                         continue
@@ -5282,7 +5358,13 @@ class _H9Pilot(_LocalCHLease):
                              actual_liw=sum(z['electric'] for z in rows))
                     if _ac03_num(r.get('q')):
                         r['error_kwh']=r['q']-r['actual_kwh']
-                        self.outcome={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
+                        self.outcome=_h9_outcome(self.rt,r)
+                # Retain revisions, including an earlier issue for the same hour.
+                items=[('v9',z['start'],z) for z in previous_rows]+[('v9',epoch,f)]
+                if self.outcome and self.outcome['start']==epoch-21600:
+                    items.append(('outcome',epoch-21600,self.outcome))
+                _h9_ledger(self.rt,items)
+                self.archive='ready'
                 audit=[z for z in audit if z['start']!=epoch][-167:]+[f]
                 if path.is_symlink():
                     raise ValueError('path')
@@ -5301,6 +5383,8 @@ class _H9Pilot(_LocalCHLease):
                 previous=epoch
             except Exception as exc:
                 self.forecast=None
+                if not imported or isinstance(exc,OSError) or type(exc).__module__=='sqlite3':
+                    self.archive='error_'+type(exc).__name__
                 self.fit_state='unavailable_'+type(exc).__name__
                 time.sleep(300)
 
@@ -5817,6 +5901,15 @@ class _H10Shadow:
             try:self.rt.g['logging'].info('ADAPTIVE_V10 %s',json.dumps(snap,allow_nan=False))
             except Exception:pass
 
+    def record(self,items):
+        if not hasattr(self.rt,'resume_path'):return
+        try:
+            _h9_ledger(self.rt,items)
+            self.publish(archive='ready')
+        except Exception as exc:
+            self.publish(archive='error_'+type(exc).__name__)
+            raise
+
     def step(self,lib,p):
         rt=self.rt
         pilot=rt._h9_pilot
@@ -5831,6 +5924,8 @@ class _H10Shadow:
                 cut=epoch*1000
                 trace,missing=_h10_trace(rt,lib,p,cut-9*24*p.H,cut,True)
                 w=_h10_train(lib,p,history,trace,cut)
+                self.record([('v10_weights',epoch,w),
+                             ('v10_trace',epoch,dict(ids=p.IDS,series=[s.rows for s in trace.s],skipped=missing))])
                 self.weights=w
                 self.publish(fit='ready' if 'off' in w else 'pulse_only',cutoff=epoch,
                              pulses=w['stop']['n'],windows=w['windows'],skipped_blocks=missing)
@@ -5856,23 +5951,33 @@ class _H10Shadow:
                 out=p.enrich(base,tr,w)
                 forecast=None
                 if out['pulse_status']=='shadow':
-                    forecast=dict(start=hour,issued=int(time.time()),**{k:round(out[k],4) for k in
+                    forecast=dict(start=hour,issued=int(time.time()),base_issued=f.get('issued'),**{k:round(out[k],4) for k in
                                   ('off_minutes','expected_stops','experimental_kwh','v9_kwh')})
-                self.publish(status=out['pulse_status'],forecast=forecast)
+                    if hasattr(rt,'resume_path'):
+                        joined=_h9_join(f,forecast)
+                        if not joined or joined['source']!='v9+v10':raise ValueError('inconsistent forecast')
+                        self.record([('joined',hour,joined),('v10_features',hour,out['features_v10'])])
+                self.publish(status=out['pulse_status'],forecast=forecast,detail=out.get('reason_v10'))
             except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None)
         # Allow Recorder to settle. Report issue time so late observations are identifiable.
-        hi=(int(time.time())-8)*1000
+        # Leave headroom for clock skew between Recorder and the controller.
+        hi=(int(time.time())-30)*1000
         lo=hi-12*p.M
         tr=_h10_trace(rt,lib,p,lo,hi)[0]
-        tr.hz.numeric(hi-p.M,hi)
+        try:tr.hz.numeric(hi-p.M,hi)
+        except ValueError:
+            self.publish(detector='incomplete_last_minute')
+            return
         for t,up in tr.boosts(lo,hi):
             if t<=self.last or t<max(w['cutoff'],lo+3*p.M):continue
             try:event=p.predict_stop(tr,t,up,w)
             except ValueError:continue
             issued=time.time()
+            pulse=dict(at=t/1000,issued=int(issued),p_stop_5m=round(event['p_stop_5m'],4),
+                       delayed=issued>=t/1000+65 or any(v==0 for a,b,v in tr.hz.cut(t,hi)))
+            self.record([('pulse',t,dict(pulse,features=event['features'],cutoff=w['cutoff']))])
             self.last=t
-            self.publish(pulse=dict(at=t/1000,issued=int(issued),p_stop_5m=round(event['p_stop_5m'],4),
-                                    delayed=issued>=t/1000+300 or any(v==0 for a,b,v in tr.hz.cut(t,hi))))
+            self.publish(pulse=pulse)
         self.publish(detector='ready')
 
     def run(self):

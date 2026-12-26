@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Add read-only v10 shadow observer for compressor rises and off-time forecasts. Keep v9 control, limits and curve unchanged.",
-  "main_sha256": "38fb47fc4b824005a7ef5bb944c102c49c03033e5ee3ba98f6b758ff7c16cdde",
+  "description": "Unify v9 and v10 history, forecasts and outcomes. Preserve legacy journals and curve. Allow Recorder to settle.",
+  "main_sha256": "c6b84742b308c9676264009e08efc118f97d54df903a2fa227770c55bcc25d90",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "f3d33b7e5e1526b706193959c8507e6f8406592ac73098a66afd4b222e654beb",
-      "new_sha256": "f8f9dd189ce7ecf3865e32dcee742179c861de8a4c016e1b03a41846804c2534"
+      "old_sha256": "f8f9dd189ce7ecf3865e32dcee742179c861de8a4c016e1b03a41846804c2534",
+      "new_sha256": "086d4eecd67d4514fa83695b0cc754a76379a6ba0c19d2b0038763d8d5fea41c"
     }
   ]
 }
