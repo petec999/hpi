@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Unify v9 and v10 history, forecasts and outcomes. Preserve legacy journals and curve. Allow Recorder to settle.",
+  "description": "Unify v9/v10 history and train earlier 20/35 Hz stop risks and conditional boost rhythm; preserve controller and journals.",
   "main_sha256": "c6b84742b308c9676264009e08efc118f97d54df903a2fa227770c55bcc25d90",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
       "old_sha256": "f8f9dd189ce7ecf3865e32dcee742179c861de8a4c016e1b03a41846804c2534",
-      "new_sha256": "086d4eecd67d4514fa83695b0cc754a76379a6ba0c19d2b0038763d8d5fea41c"
+      "new_sha256": "081b6498fbac3d7c87fd3dd2a9019be9ffa129925bdd7b270f111eff989a481f"
     }
   ]
 }

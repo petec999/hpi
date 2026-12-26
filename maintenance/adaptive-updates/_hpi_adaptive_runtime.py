@@ -5837,6 +5837,111 @@ def _h10_trace(rt,lib,p,lo,hi,training=False):
         if lo<hi:time.sleep(.25)
     return p.Trace(data),missed
 
+def _h10_early_specs(p):
+    return {'entry20':(8*p.M,30*1000), 'down35':(10*p.M,p.M)}
+
+def _h10_early_edges(p,tr,kind,lo,hi):
+    """Causal descending edges, grouped by uninterrupted positive FACT."""
+    horizon,prior=_h10_early_specs(p)[kind]
+    previous=None
+    run=None
+    for a,b,v in tr.hz.rows:
+        if a>=hi:break
+        old=previous
+        previous=(a,b,v)
+        if not p.num(v) or v<=0:
+            run=None
+            continue
+        if not old or old[1]!=a or not p.num(old[2]) or old[2]<=0:
+            run=a
+            continue
+        if a<lo:continue
+        edge=(old[2]>20 and v==20) if kind=='entry20' else (old[2]>=35 and v<35)
+        if not edge:continue
+        try:
+            values=tr.hz.numeric(a-prior,a)
+            if not all(q>20 if kind=='entry20' else q>=35 for _,_,q in values):continue
+            yield a,run
+        except ValueError:continue
+
+def _h10_early_features(p,tr,t):
+    # Only observations at or before issue-origin. Include outdoor validity
+    # to match the historical cohort, but do not use it as a fitted feature.
+    c,wi,wo,ext=[x.at(t) for x in (tr.curve,tr.wi,tr.wo,tr.out)]
+    if not all(p.num(v) for v in (c,wi,wo,ext)):raise ValueError('missing temp')
+    a=t-3*p.M
+    for span in (tr.hz,tr.wi,tr.wo):span.numeric(a,t+1)
+    if not tr.mode(a,t+1) or not tr.curve.const(a,t+1,c):raise ValueError('changed mode')
+    return dict(two_gap=wo-c,twi_gap=wi-c,return_rise=wi-tr.wi.at(a),supply_rise=wo-tr.wo.at(a))
+
+def _h10_early_label(p,tr,t,horizon,covered):
+    end=t+horizon
+    for a,b,v in tr.hz.cut(t,end):
+        if not p.num(v) or v<0:raise ValueError('gap')
+        if v==0:end=a+1;break
+    if not covered(t-3*p.M,end):raise ValueError('energy')
+    if not tr.mode(t-3*p.M,end) or not tr.curve.const(t-3*p.M,end,tr.curve.at(t)):
+        raise ValueError('mode')
+    return int(tr.hz.at(end-1)==0)
+
+def _h10_early_examples(p,tr,cut,covered,kind):
+    horizon,_=_h10_early_specs(p)[kind]
+    examples=[]
+    last={}
+    for t,run in _h10_early_edges(p,tr,kind,cut-216*p.H,cut):
+        if t+horizon>cut or t-last.get(run,-10**15)<horizon:continue
+        try:
+            x=_h10_early_features(p,tr,t)
+            y=_h10_early_label(p,tr,t,horizon,covered)
+        except ValueError:continue
+        examples.append(dict(t=t,run=run,stop=y,**x))
+        last[run]=t
+    return examples
+
+def _h10_early_train(p,tr,cut,covered):
+    models={}
+    for kind in _h10_early_specs(p):
+        rows=_h10_early_examples(p,tr,cut,covered,kind)
+        positive=sum(r['stop'] for r in rows)
+        if len(rows)>=40 and min(positive,len(rows)-positive)>=5:
+            try:
+                models[kind]=dict(_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.),
+                                  positives=positive)
+            except (ValueError,ArithmeticError):continue
+    return models
+
+def _h10_full_pulse(p,tr,t,up):
+    # Full low phase, including a real descent from >=35 Hz; no missing data.
+    tr.pulse(t,up)
+    rr=tr.hz.rows
+    j=next((i for i in range(len(rr)-1,-1,-1) if rr[i][0]<=up-1<rr[i][1]),None)
+    if j is None:raise ValueError('no plateau')
+    while j>0 and rr[j-1][1]==rr[j][0] and p.num(rr[j-1][2]) and 0<rr[j-1][2]<35:j-=1
+    a=rr[j][0]
+    if j==0 or rr[j-1][1]!=a or not p.num(rr[j-1][2]) or rr[j-1][2]<35:
+        raise ValueError('partial descent')
+    if not tr.mode(a,t+1) or not tr.curve.const(a,t+1,tr.curve.at(t)):raise ValueError('mode')
+
+def _h10_rhythm(p,tr,t,up):
+    """Next boost timing conditional on continued same-mode compressor operation."""
+    _h10_full_pulse(p,tr,t,up)
+    lo=max(t-60*p.M,tr.hz.rows[0][0])
+    candidates=[]
+    for a,b in tr.boosts(lo,t):
+        try:
+            _h10_full_pulse(p,tr,a,b)
+            candidates.append(a)
+        except ValueError:continue
+    if not candidates:return None
+    prev=candidates[-1]
+    if not (6*p.M<=t-prev<=60*p.M):return None
+    try:
+        if not all(v>0 for _,_,v in tr.hz.numeric(prev,t+1)):return None
+        if not tr.mode(prev,t+1) or not tr.curve.const(prev,t+1,tr.curve.at(t)):return None
+    except ValueError:return None
+    return dict(at=t/1000,previous_at=prev/1000,interval_min=round((t-prev)/p.M,3),
+                next_if_continuing=(t+t-prev)/1000,conditional=True)
+
 def _h10_train(lib,p,history,tr,cut):
     """Replay only settled labels. Use an extra two-hour washout after excluded hours."""
     H=p.H
@@ -5850,7 +5955,8 @@ def _h10_train(lib,p,history,tr,cut):
         try:rows.append(dict(stop=tr.label(t),**tr.pulse(t,up)))
         except ValueError:continue
     if len(rows)<40 or len({r['stop'] for r in rows})<2:raise ValueError('few_pulses')
-    weights=dict(cutoff=cut,stop=_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.))
+    weights=dict(cutoff=cut,stop=_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.),
+                 early=_h10_early_train(p,tr,cut,covered))
     samples=[]
     baseline=None
     for t in range(cut-9*24*H+6*H,cut-5*H,H):
@@ -5891,6 +5997,8 @@ class _H10Shadow:
         self.summary={}
         self.next_fit=0
         self.next_forecast=0
+        self.early_last={}
+        self.early_pending={}
         self.publish(fit='waiting_v9',mode='shadow',write_authorized=False)
 
     def publish(self,**kw):
@@ -5909,6 +6017,63 @@ class _H10Shadow:
         except Exception as exc:
             self.publish(archive='error_'+type(exc).__name__)
             raise
+
+    def lookup(self,kind,t):
+        return _h9_ledger(self.rt,lookup=(kind,t)) if hasattr(self.rt,'resume_path') else None
+
+    def mod_report(self,**kw):
+        self.publish(modulation=dict(self.summary.get('modulation',{}),**kw))
+
+    def modulation(self,lib,p,tr,w,lo,hi):
+        # Samples append to the shared archive. No setting writes. LEW and
+        # counter eligibility are verified at the later daily historical refit.
+        if not w.get('early'):return
+        for kind,(horizon,prior) in _h10_early_specs(p).items():
+            model=w['early'].get(kind)
+            if not model:continue
+            last=self.early_last.get(kind,-10**15)
+            for t,run in _h10_early_edges(p,tr,kind,lo+3*p.M,hi):
+                if t<=last or t<w['cutoff']:continue
+                if t-last<horizon:
+                    try:
+                        if all(v>0 for _,_,v in tr.hz.numeric(last,t+1)):continue
+                    except ValueError:pass
+                try:
+                    x=_h10_early_features(p,tr,t)
+                    prob=p.score(model,x)
+                except ValueError:continue
+                key='early_'+kind
+                old=self.lookup(key,t)
+                if old is not None:
+                    event=old
+                else:
+                    issued=time.time()
+                    try:delayed=issued>=t/1000+65 or any(v==0 for _,_,v in tr.hz.numeric(t,hi))
+                    except ValueError:delayed=True
+                    event=dict(at=t/1000,issued=int(issued),risk=round(prob,4),
+                               horizon_min=horizon//p.M,delayed=delayed,
+                               qualification='pending_hour_validation',cutoff=w['cutoff'],
+                               write_authorized=False,features=x)
+                    self.record([(key,t,event)])
+                self.early_pending[(kind,t)]=event
+                self.early_last[kind]=last=t
+                self.mod_report(**{kind:{k:v for k,v in event.items() if k!='features'}})
+            # Archive observed outcomes separately; daily refit uses only clean
+            # labels rebuilt from history. Never use these provisional labels
+            # directly as training pairs.
+        for (kind,t),event in list(self.early_pending.items()):
+            horizon,_=_h10_early_specs(p)[kind]
+            if t+horizon>hi:continue
+            key='early_outcome_'+kind
+            old=self.lookup(key,t)
+            if old is None:
+                try:
+                    y=_h10_early_label(p,tr,t,horizon,lambda a,b:True)
+                    result=dict(at=t/1000,stop=y,qualification='pending_hour_validation')
+                except ValueError:
+                    result=dict(at=t/1000,stop=None,qualification='censored')
+                self.record([(key,t,result)])
+            del self.early_pending[(kind,t)]
 
     def step(self,lib,p):
         rt=self.rt
@@ -5929,6 +6094,9 @@ class _H10Shadow:
                 self.weights=w
                 self.publish(fit='ready' if 'off' in w else 'pulse_only',cutoff=epoch,
                              pulses=w['stop']['n'],windows=w['windows'],skipped_blocks=missing)
+                self.mod_report(fit='ready' if len(w['early'])==2 else 'partial',
+                             samples={k:v['n'] for k,v in w['early'].items()},
+                             positives={k:v['positives'] for k,v in w['early'].items()})
             except Exception as exc:
                 self.publish(fit='fit_error_'+type(exc).__name__)
         w=self.weights
@@ -5962,12 +6130,13 @@ class _H10Shadow:
         # Allow Recorder to settle. Report issue time so late observations are identifiable.
         # Leave headroom for clock skew between Recorder and the controller.
         hi=(int(time.time())-30)*1000
-        lo=hi-12*p.M
+        lo=hi-15*p.M
         tr=_h10_trace(rt,lib,p,lo,hi)[0]
         try:tr.hz.numeric(hi-p.M,hi)
         except ValueError:
             self.publish(detector='incomplete_last_minute')
             return
+        self.modulation(lib,p,tr,w,lo,hi)
         for t,up in tr.boosts(lo,hi):
             if t<=self.last or t<max(w['cutoff'],lo+3*p.M):continue
             try:event=p.predict_stop(tr,t,up,w)
@@ -5978,6 +6147,32 @@ class _H10Shadow:
             self.record([('pulse',t,dict(pulse,features=event['features'],cutoff=w['cutoff']))])
             self.last=t
             self.publish(pulse=pulse)
+            if w.get('early'):
+                rhythm=self.lookup('modulation_rhythm',t)
+                if rhythm is None:
+                    try:
+                        rhythm=_h10_rhythm(p,tr,t,up)
+                        if rhythm is None and t-lo<60*p.M:
+                            long,_=_h10_trace(rt,lib,p,t-63*p.M,t+1)
+                            rhythm=_h10_rhythm(p,long,t,up)
+                    except (ValueError,KeyError):rhythm=None
+                    except Exception as exc:
+                        self.mod_report(rhythm_status='read_error_'+type(exc).__name__)
+                        rhythm=None
+                    if rhythm is not None:
+                        rhythm.update(issued=int(issued),delayed=pulse['delayed'],
+                                      qualification='pending_hour_validation',write_authorized=False)
+                        self.record([('modulation_rhythm',t,rhythm)])
+                self.mod_report(rhythm=rhythm,rhythm_status='conditional' if rhythm else 'unavailable')
+        rhythm=(self.summary.get('modulation') or {}).get('rhythm')
+        if rhythm:
+            origin=round(rhythm['at']*1000)
+            try:
+                continuing=(hi/1000<=rhythm['next_if_continuing'] and
+                            all(v>0 for _,_,v in tr.hz.numeric(origin,hi)) and
+                            tr.mode(origin,hi) and tr.curve.const(origin,hi,tr.curve.at(origin)))
+            except ValueError:continuing=False
+            if not continuing:self.mod_report(rhythm_status='expired')
         self.publish(detector='ready')
 
     def run(self):
