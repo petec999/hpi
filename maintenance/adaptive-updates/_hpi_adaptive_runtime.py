@@ -5184,6 +5184,7 @@ class _H9Pilot(_LocalCHLease):
         self.since=self.prev=self.context=None
         self.forecast=None
         self.fit_state='warmup'
+        self.pairs=0
         self.last_idle=self.start_cycle=None
         self.last_log=None
         self.last_stamp=-1
@@ -5214,7 +5215,7 @@ class _H9Pilot(_LocalCHLease):
         row=self.row
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
-                    final_room=f.get('final'),pairs=f.get('n'),trials=len(row['trials']),
+                    final_room=f.get('final'),pairs=self.pairs,trials=len(row['trials']),
                     sign=row.get('sign'),base=row.get('base'),confirmed=row.get('confirmed'),
                     return_ack=row.get('return_ack'),restored=row.get('restored'),
                     last=row['trials'][-1] if row['trials'] else None,
@@ -5244,10 +5245,20 @@ class _H9Pilot(_LocalCHLease):
                 lib=_h9_library(self.rt.g['config']['HOMEASSISTANT']['insidesensor'])
                 end=lib.utc(epoch)
                 self.fit_state='loading'
-                rows,last=_h9_live(self.rt,lib,end)
                 if weights is None or end-lib.utc(weights['trained_through'])>=6*lib.HOUR:
                     self.fit_state='refitting'
                     weights=_h9_train(lib,_h9_history(self.rt,lib,end),end)
+                    self.pairs=weights['samples']
+                self.fit_state='verifying'
+                try:
+                    rows,last=_h9_live(self.rt,lib,end)
+                except ValueError as exc:
+                    if str(exc)=='Zerowy pobór pompy lub możliwe dogrzewanie':
+                        self.fit_state='excluded_lew_or_zero_liw'
+                        self.forecast=None
+                        previous=epoch
+                        continue
+                    raise
                 cfg=self.rt.curve_settings()
                 if not cfg or cfg['mode']!='manual':
                     raise ValueError('mode')
