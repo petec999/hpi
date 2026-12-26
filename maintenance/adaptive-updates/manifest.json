@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "One-off manual heating curve edit at [6,8) C only: 29 to 28 C. Local journal match, verified Auto idle, exclusive claim. No direct commands. Expires 2026-12-26 18:00 UTC.",
-  "main_sha256": "74c56cf92ec6d24130fee7dccf51a0863ad93f465efb18455da2b91c18430901",
+  "description": "Local v9 rolling ridge forecast and bounded CH feedback pilot with guarded native return and audit. No permanent curve edits.",
+  "main_sha256": "6be40428b65d0e9f3bf0da20fc4448651d1ffacbd93a81927500433a4efada14",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "d2f1dbb0ef863926965d18fdac578716813377bc720e2a1e53c3f62f607c62bf",
-      "new_sha256": "c70c79ed8c641e99c1f9a6bea8da2cba0995f5b5ad580d5187da66f4a624bccf"
+      "old_sha256": "c70c79ed8c641e99c1f9a6bea8da2cba0995f5b5ad580d5187da66f4a624bccf",
+      "new_sha256": "4072ebd4f6160b8781903d024e6f8b7f20d12ab2d334790e7bb62e58bc080628"
     }
   ]
 }

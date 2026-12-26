@@ -2048,6 +2048,7 @@ class Runtime:
             _install_indoor_event(self)
             _local_ch_start(self)
             _local_ch_minus_start(self)
+            _h9_start(self)
             try:
                 _nfw_start(self)
             except Exception:
@@ -2608,7 +2609,7 @@ class Runtime:
                 blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
-            return dict(self.status,indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
+            return dict(self.status,adaptive_v9=_h9_report(self),indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
                         local_ch_lease=self._ch_lease.plus_report() if hasattr(self,"_ch_lease") else None,
                         local_ch_minus_lease=self._ch_minus_lease.report() if hasattr(self,"_ch_minus_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
@@ -4695,3 +4696,825 @@ def _local_ch_minus_start(rt):
         threading.Thread(target=job.run,name='CH-Lease-Minus-01',daemon=True).start()
     except Exception:
         rt.g['logging'].exception('CH_LEASE_MINUS_01 startup failed')
+
+
+def _h9_library(room_id):
+    from datetime import datetime, timezone, timedelta
+    from statistics import mean
+    from types import SimpleNamespace
+    try:
+        from zoneinfo import ZoneInfo
+        ZONE=ZoneInfo('Europe/Warsaw')
+    except ImportError:
+        ZONE=timezone(timedelta(hours=1))  # Winter campaign only.
+    UTC=timezone.utc
+    HOUR=timedelta(hours=1)
+    SENSORS = {
+        'outside': 'sensor.haierpi_outside_temperature',
+        'room': room_id,
+        'heat': 'sensor.haier_bilans_cieplo_netto_suma',
+        'gross': 'sensor.haier_bilans_cieplo_brutto_suma',
+        'loss': 'sensor.haier_bilans_cieplo_odebrane_suma',
+        'electric': 'sensor.zamel_liw_01_electricity_meter_value',
+        'airwell': 'sensor.zamel_lew_01_electricity_meter_total_forward_active_energy',
+        'compressor': 'sensor.haierpi_compressor_fact'
+    }
+
+    def utc(value):
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value/1000 if value > 10**11 else value, UTC)
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace('Z','+00:00'))
+        if value.tzinfo is None:
+            raise ValueError('Potrzebna data ze strefą czasową')
+        return value.astimezone(UTC)
+
+    def num(x):
+        return isinstance(x, (int,float)) and not isinstance(x,bool) and math.isfinite(x)
+
+    def from_recorder(payload, end, minutes=60):
+        """Przetwarza odpowiedź get_statistics lub WS, bez zapytań i bez zapisów.
+        Użyj także godziny poprzedzającej początek danych dla zmian liczników.
+        """
+        if minutes not in (60,5):
+            raise ValueError('Krok czasowy')
+        end = utc(end)
+        step = timedelta(minutes=minutes)
+        if end.minute or end.second or end.microsecond:
+            raise ValueError('Koniec musi wypaść o pełnej godzinie')
+        payload = payload.get('response',payload)
+        data = payload.get('statistics',payload)
+        series = {}
+        for key, sensor in SENSORS.items():
+            tab = {}
+            for record in data.get(sensor, []):
+                t = utc(record['start'])
+                if t >= end or t < end-6*HOUR-step:
+                    continue
+                if t in tab or utc(record['end']) != t+step:
+                    raise ValueError('Duplikat albo niepełny przedział '+key)
+                tab[t] = record
+            series[key] = tab
+        slots = []
+        for i in range(360//minutes):
+            t = end-6*HOUR+i*step
+            r = {'start':t.isoformat()}
+            for key in ('outside','room','compressor'):
+                v = series[key].get(t,{}).get('mean')
+                if not num(v):
+                    raise ValueError('Brak średniej '+key)
+                r[key] = v
+            for key in ('heat','gross','loss','electric','airwell'):
+                a = series[key].get(t-step,{}).get('state')
+                b = series[key].get(t,{}).get('state')
+                change = series[key].get(t,{}).get('change')
+                if not all(num(v) for v in (a,b,change)) or abs(b-a-change) > .005001:
+                    raise ValueError('Granice liczników '+key)
+                if key != 'heat' and change < -1e-6:
+                    raise ValueError('Cofnięcie licznika '+key)
+                r[key] = change
+            if abs(r['heat']-r['gross']+r['loss']) > .005001:
+                raise ValueError('Bilans netto')
+            if minutes == 60 and (r['electric'] <= 0 or r['airwell'] >= .04):
+                raise ValueError('Zerowy pobór pompy lub możliwe dogrzewanie')
+            slots.append(r)
+        return slots
+
+    def verify_recent(hourly, five):
+        if len(hourly) != 6 or len(five) != 72:
+            raise ValueError('Niepełny zakres')
+        for i,r in enumerate(hourly):
+            part = five[12*i:12*(i+1)]
+            for j,s in enumerate(part):
+                if utc(s['start']) != utc(r['start'])+timedelta(minutes=5*j):
+                    raise ValueError('Niezgodne godziny')
+            for k in ('heat','electric','gross','loss'):
+                if abs(r[k]-sum(s[k] for s in part)) > .005001:
+                    raise ValueError('Niespójność danych 5 min i 1 h dla '+k)
+
+    WATER='sensor.haier_history_twi'
+    CURVE='sensor.haierpi_heating_curve_value'
+    IDS=list(SENSORS.values())+[WATER,CURVE]
+    OLD=(30,30,29,28,27,24)
+    CURRENT=(30,29,28,27,26,25)
+    EDGES=(2,4,6,8,10,15)
+    def clip(v,low=0.,high=1.):
+        return min(high,max(low,v))
+
+    def smooth(x):
+        weights=[math.exp(i/3.) for i in range(len(x))]
+        return sum(a*b for a,b in zip(x,weights))/sum(weights)
+
+    def linear(f,x):
+        return f['bias']+sum(x[k]*v for k,v in f['weights'].items())
+
+    def inputs(t,rows):
+        if len(rows)!=6 or any(utc(row['start'])!=t-(6-i)*HOUR for i,row in enumerate(rows)):
+            raise ValueError('Potrzeba 6 ciągłych godzin')
+        o,r,q,tw,cv,lo,hz,hi=[[v[k] for v in rows] for k in ('outside','room','heat','twi','curve','low','compressor','high')]
+        if not all(num(x) for seq in (o,r,q,tw,cv,lo,hz,hi) for x in seq):
+            raise ValueError('Brak wartości liczbowej')
+        if not all(0<=l<=f+1e-8 and f<=h+1e-8 for l,f,h in zip(lo,hz,hi)):
+            raise ValueError('Niespójne FACT')
+        off=[1. if h==0 else 0. if l>0 else clip(1-f/max(1,.9*h)) for l,f,h in zip(lo,hz,hi)]
+        gap=[u-v for u,v in zip(tw,cv)]
+        hour=t.astimezone(ZONE).hour
+        angle=hour*math.pi/12
+        return dict(outside_3h=mean(o[-3:]),room_C=r[-1],room_change=r[-1]-r[0],sin=math.sin(angle),
+                    cos=math.cos(angle),sin2=math.sin(2*angle),cos2=math.cos(2*angle),
+                    morning=float(hour==8),room_lag=r[-1]-smooth(r),gap=gap[-1],fast=smooth(gap),
+                    balance6=mean(q)-.17*(mean(r)-mean(o)),off6=mean(off),off1=off[-1],
+                    tout6=mean(o),indoor6=mean(r),net6=mean(q),last=o[-1],rise=o[-1]-o[-3],
+                    rise6=o[-1]-o[0])
+
+    def weather(t,x,fit,snapshot):
+        if snapshot is None:
+            return [x['last']+clip(linear(fit,x),-3,3)]*6
+        age=t-utc(snapshot['available_by'])
+        if age<0*HOUR or age>6*HOUR or snapshot['unit']!='°C':
+            raise ValueError('Niewłaściwa data lub jednostka prognozy')
+        d={}
+        for v in snapshot['forecast']:
+            j=utc(v['datetime'])
+            if j in d or not num(v['temperature']):raise ValueError('Błąd prognozy')
+            d[j]=v['temperature']
+        return [mean([d[t+i*HOUR],d[t+(i+1)*HOUR]]) for i in range(6)]
+
+    def curve_change(weather,room,table,offset,local):
+        if len(table)!=6 or not all(num(k) for k in (*table,offset)):
+            raise ValueError('Potrzeba sześciu punktów i liczbowego przesunięcia')
+        effect=0.; terms=[]; plan=[]
+        for o in weather:
+            bins=[sum(z>=k for k in EDGES)-1 for z in ([o+j/4 for j in range(-4,5)] if local else [o])]
+            refs=[OLD[b] if b>=0 else None for b in bins]
+            # Unknown colder bands have zero assumed change and no invented target.
+            step=mean([table[b]-OLD[b]+offset if b>=0 else 0. for b in bins])
+            plan.append(None if None in refs else mean(refs)+step)
+            mean_step=step+(effect-step)*3*(1-math.exp(-1/3))
+            effect=step+(effect-step)*math.exp(-1/3)
+            terms.append(mean_step/max(4,(mean(v for v in refs if v is not None) if any(refs) else 30)-room))
+        return clip(mean(terms),-.25,.25),plan
+
+    def predict7(t,rows,last5,weights,table=CURRENT,offset=0.,snapshot=None):
+        if t<utc(weights['trained_through']):raise ValueError('Użyto modelu wytrenowanego później')
+        x=inputs(t,rows)
+        wx=weather(t,x,weights['weather'],snapshot)
+        x['forecast_C']=mean(wx)
+        q=linear(weights['energy'],x)
+        end_room=x['room_C']+linear(weights['room'],x)
+        if q<=0:raise ValueError('Prognoza poza zakresem')
+        factor,plan=curve_change(wx,x['room_C'],table,offset,snapshot is None)
+        phase=0.
+        if last5 is not None:
+            tw,cv,hz=last5
+            if not all(num(k) for k in last5) or hz<0:raise ValueError('Błędna próbka 5 min')
+            direction=1 if hz>=10 else -1
+            phase=direction*clip(direction*(tw-cv+.25)/1.75)*clip(direction*x['rise'])*clip(direction*(mean(wx)-x['outside_3h']))
+        q7=q*(1+factor)-3*phase
+        if q7<=0 or not math.isfinite(q7):raise ValueError('Błędny bilans')
+        flags=[k for k,(lo,hi) in weights['limits'].items() if not lo<=x[k]<=hi]
+        return dict(start=t.astimezone(ZONE).isoformat(),end=(t+6*HOUR).astimezone(ZONE).isoformat(),
+                    status='out_of_domain' if flags else 'shadow',out_of_range=flags,
+                    heat_kwh=None if flags else q7,raw_kwh=q7,mean_kw=None if flags else q7/6,
+                    room_final_hour_C=None if flags else end_room,raw_room_C=end_room,
+                    last_room_C=x['room_C'],outdoor_forecast_C=mean(wx),weather_source='snapshot' if snapshot else 'local',
+                    net_minus_reference_6h_kwh=6*x['balance6'],curve_effect_kwh=q*factor,
+                    plan_C=plan,phase_effect_kwh=-3*phase,phase_available=last5 is not None,
+                    write_authorized=False)
+
+    def table_of(payload):
+        data=payload.get('response',payload)
+        return data.get('statistics',data)
+
+    def one(data,name,t,step):
+        v=[r for r in data[name] if utc(r['start'])==t]
+        if len(v)!=1 or utc(v[0]['end'])!=t+step or not num(v[0].get('mean')):
+            raise ValueError('Luka lub duplikat '+name)
+        return v[0]
+
+    def parse(payload,t):
+        hourly=table_of(payload['hour']);fine=table_of(payload['5minute'])
+        rows=from_recorder(hourly,t)
+        five=from_recorder(fine,t,5)
+        verify_recent(rows,five)
+        for i,row in enumerate(rows):
+            j=utc(row['start'])
+            fact=one(hourly,SENSORS['compressor'],j,HOUR)
+            row.update(low=fact['min'],high=fact['max'],curve=one(hourly,CURVE,j,HOUR)['mean'],
+                       twi=one(hourly,WATER,j,HOUR)['mean'])
+            if abs(row['airwell']-sum(v['airwell'] for v in five[12*i:12*i+12]))>.005001:
+                raise ValueError('Rozbieżność LEW')
+        step=HOUR/12
+        last5=[one(fine,key,t-step,step)['mean'] for key in (WATER,CURVE,SENSORS['compressor'])]
+        return rows,last5
+
+    v7=SimpleNamespace(predict=predict7,clip=clip,inputs=inputs,weather=weather,linear=linear,utc=utc,ZONE=ZONE,HOUR=HOUR,CURRENT=CURRENT)
+
+
+    # Effective capacities (kWh/K), conductances (kW/K), and noise standard deviations (K).
+    DEFAULT=dict(ca=3.,cm=15.,ha=.17,hm=.8,qa=.16,qm=.04,obs=.12,ref=20.5,feedback=.22)
+
+    def matrix(p):
+        # Backward Euler for a one hour step. The two coupling terms cancel in the energy sum.
+        ca,cm,ha,hm=[p[k] for k in ('ca','cm','ha','hm')]
+        if min(ca,cm,ha,hm,p['obs'])<=0 or min(p['qa'],p['qm'])<0:
+            raise ValueError('Parametry RC poza zakresem')
+        d=(ca+ha+hm)*(cm+hm)-hm*hm
+        return ((cm+hm)*ca/d,hm*cm/d,hm*ca/d,(ca+ha+hm)*cm/d,(cm+hm)/d,hm/d)
+
+    def step(state,wx,heat,F,p):
+        a,b,c,d,e,f=F
+        air,mass=state
+        u=p['ha']*wx+heat
+        return (a*air+b*mass+e*u, c*air+d*mass+f*u)
+
+    def update(state,P,sensed,F,p):
+        a,b,c,d=F[:4]
+        x,y,z=P
+        # P prior = F P F' + Q. Store only the upper triangle.
+        A=a*a*x+2*a*b*y+b*b*z+p['qa']**2
+        B=a*c*x+(a*d+b*c)*y+b*d*z
+        D=c*c*x+2*c*d*y+d*d*z+p['qm']**2
+        R=p['obs']**2
+        S=A+R
+        innovation=sensed-state[0]
+        return (state[0]+A/S*innovation,state[1]+B/S*innovation),(R*A/S,R*B/S,D-B*B/S),innovation,S
+
+    def identify(rows,p,filtered=True):
+        # Each call starts at the centre of the first observed hour. No carried state across gaps.
+        F=matrix(p)
+        state=(rows[0]['room'],)*2
+        P=(p['obs']**2,0.,.75**2)
+        innovations=[]
+        for prev,row in zip(rows,rows[1:]):
+            w=.5*(prev['outside']+row['outside'])
+            q=.5*(prev['heat']+row['heat'])
+            state=step(state,w,q,F,p)
+            if filtered:
+                state,P,error,S=update(state,P,row['room'],F,p)
+            else:
+                error=row['room']-state[0]
+            innovations.append(error)
+        return state,P,innovations
+
+    def simulate(rows,wx,p,filtered=True):
+        start,P,errors=identify(rows,p,filtered)
+        F=matrix(p)
+        ref=p['ref']
+        state=start
+        prev_w,prev_q=rows[-1]['outside'],rows[-1]['heat']
+        powers=[]
+        for w in wx:
+            # Model of heating *delivered*, not a command or thermostat setpoint.
+            q=max(0.,p['ha']*(ref-w)+p['feedback']*(ref-.5*sum(state)))
+            powers.append(q)
+            state=step(state,.5*(w+prev_w),.5*(q+prev_q),F,p)
+            prev_w,prev_q=w,q
+        return dict(air=start[0],mass=start[1],air_mass=start[0]-start[1],
+                    innovation=errors[-1],error_mean=mean(errors),rc_kwh=sum(powers),
+                    rc_delta=state[0]-rows[-1]['room'],mass_change=state[1]-start[1])
+
+    rc=SimpleNamespace(simulate=simulate)
+    VERSION='8.0'
+    ENERGY='room_C sin cos morning outside_3h gap fast balance6 off6 off1 tout6 mass innovation air_mass rc_delta'.split()
+    ROOM='room_C sin cos morning outside_3h sin2 cos2 indoor6 tout6 net6 mass innovation mass_change'.split()
+
+    def predict8(t,rows,last5,weights,table=v7.CURRENT,offset=0.,snapshot=None):
+        if weights.get('version')!=VERSION:
+            raise ValueError('Niezgodna wersja parametrów')
+        if t<v7.utc(weights['trained_through']):
+            raise ValueError('Dane treningowe późniejsze niż prognoza')
+        x=v7.inputs(t,rows)
+        wx=v7.weather(t,x,weights['weather'],snapshot)
+        x['forecast_C']=sum(wx)/6.
+        phys=rc.simulate(rows,wx,weights['rc'],weights['kalman'])
+        x.update(phys)
+        # Learned calibration of the RC state and its six-hour trajectory.
+        energy=v7.linear(weights['energy'],x)
+        change=v7.linear(weights['room'],x)
+        # Reuse v7 corrections, range filter and response schema exactly.
+        head=dict(weights,energy=dict(bias=energy,weights={}),room=dict(bias=change,weights={}))
+        result=v7.predict(t,rows,last5,head,table,offset,snapshot)
+        if not all(math.isfinite(z) for z in [energy,change,*phys.values()]):
+            raise ValueError('Nieprawidłowa prognoza')
+        result.update(model='v8',rc_state=phys,heat_before_controls_kwh=energy,
+                      calibrated_minus_rc_kwh=energy-phys['rc_kwh'],
+                      calibrated_minus_rc_C=change-phys['rc_delta'],
+                      kalman=weights['kalman'],history_hours=6)
+        return result
+
+    v8=SimpleNamespace(predict=predict8)
+    def predict(t,rows,last5,weights,table=v7.CURRENT,offset=0.,snapshot=None):
+        base = v8.predict(t,rows,last5,weights,table,offset,snapshot)
+        x = v7.inputs(t,rows)
+        p = weights['rc']
+        ambient = [r['outside'] for r in rows]
+        wx = base['outdoor_forecast_C']
+        air = base['rc_state']['air']
+        # Rapid one-hour reversal after a contrary two-hour trend makes the
+        # last compressor sample a weak indicator for the next six hours.
+        jump = ambient[-1]-ambient[-2]
+        prior = ambient[-2]-ambient[-4]
+        reversal = clip((abs(jump)-1)/1.5) if jump*prior<0 else 0.
+        phase = base['phase_effect_kwh']
+        restored = -phase*reversal
+        # Duty estimate from FACT is just a scaling proxy. It is not a transition log.
+        power = clip(x['net6']/max(.25,1-x['off6']),2.,4.)
+        cycling = clip(x['off6']/.2)
+        mild = clip((wx-1)/2)
+        # Winter daytime overlap. No future PV or room measurements.
+        light = sum(9 <= (t+j*v7.HOUR).astimezone(v7.ZONE).hour < 14 for j in range(6))/5
+        daytime = power*light*mild*cycling*clip((air-20.25)/.75)
+        # High return water during a sustained warm-up can precede a stop,
+        # including when the compressor has just stopped.
+        gap = last5[0]-last5[1] if last5 is not None else x['gap']
+        water = power*clip(x['rise'])*clip(gap)*mild*(1-reversal)*clip((x['room_C']-20)/.8)
+        # When weather is stable and the house is not cooling, shrink excessive
+        # forecasts towards envelope losses. Leave planned curve changes intact.
+        spread = max(ambient)-min(ambient)
+        stable = (clip(1-spread/2)*cycling*clip((x['last']-4)/2)
+                  *clip(1+2*x['room_change'])*clip(1+x['rise6']/2))
+        env = x['last'] if snapshot is None else wx
+        loss = 6*p['ha']*(p['ref']-env)
+        plateau = stable*clip(base['raw_kwh']-base['curve_effect_kwh']-loss,0,4)
+        if snapshot is not None:
+            # External cooling weakens the assumption of sustained warmth.
+            confidence = clip(1+(wx-x['last'])/3)
+            water *= confidence
+            plateau *= confidence
+        # Use only the dominant signal so the same heat is never subtracted twice.
+        terms = dict(daytime=daytime,water=water,plateau=plateau)
+        amount = min(max(terms.values()),.30*(base['raw_kwh']+restored))
+        q = base['raw_kwh']+restored-amount
+        if not math.isfinite(q) or q<=0:
+            raise ValueError('Błędny bilans v9')
+        ok = base['status']=='shadow'
+        return dict(base,model='v9',raw_kwh=q,heat_kwh=q if ok else None,mean_kw=q/6 if ok else None,
+                    v8_raw_kwh=base['raw_kwh'],v8_phase_kwh=phase,phase_effect_kwh=phase+restored,
+                    phase_recovery_kwh=restored,dominant=max(terms,key=terms.get) if amount else 'none',
+                    candidates_kwh=terms,load_reduction_kwh=amount,
+                    adjustment_kwh=q-base['raw_kwh'],duty_power_proxy_kw=power)
+
+    return SimpleNamespace(**locals())
+
+# V9: no hardcoded meter values or household regression coefficients.
+def _h9_fit(rows, features, label, alpha, half=None):
+    """Standardised ridge regression, positive regularisation, only completed rows."""
+    n=len(rows)
+    if n<48:
+        raise ValueError('few_samples')
+    w=[2**(-r['age']/half) if half else 1. for r in rows]
+    sw=sum(w)
+    w=[u/sw for u in w]
+    def avg(k):
+        return sum(t*r[k] for r,t in zip(rows,w))
+    mu=[avg(k) for k in features]
+    y=avg(label)
+    sd=[math.sqrt(sum(t*(r[k]-m)**2 for r,t in zip(rows,w))) for k,m in zip(features,mu)]
+    sd=[d if d>=1e-4 else 1. for d in sd]
+    cols=[[(r[k]-m)/d for r in rows] for k,m,d in zip(features,mu,sd)]
+    inputs=cols+[[r[label]-y for r in rows]]
+    a=[[sum(x*z*t for x,z,t in zip(v,u,w))+(alpha/n if i==j else 0.)
+        for j,u in enumerate(inputs)] for i,v in enumerate(cols)]
+    for i,line in enumerate(a):
+        if line[i]<=1e-9:
+            raise ValueError('ill_conditioned')
+        a[i]=[x/line[i] for x in line]
+        for j,row in enumerate(a):
+            if i!=j:
+                a[j]=[x-row[i]*z for x,z in zip(row,a[i])]
+    beta=[v[-1]/d for v,d in zip(a,sd)]
+    return dict(bias=y-sum(m*b for m,b in zip(mu,beta)),weights=dict(zip(features,beta)))
+
+def _h9_train(lib,hours,end):
+    """Fit locally on a rolling window. Future labels are excluded for each weather feature."""
+    wx_keys=['last','rise','rise6','sin','cos']
+    rc=dict(lib.DEFAULT,ca=8.,cm=40.,qa=.2,obs=.08)
+    examples=[]
+    weather=[]
+    for t in sorted(hours):
+        if t+6*lib.HOUR>end:
+            break
+        seq=[hours.get(t+j*lib.HOUR) for j in range(-6,6)]
+        if not all(seq):
+            continue
+        x=lib.inputs(t,seq[:6])
+        x.update(origin=t,age=(end-t)/lib.HOUR,delta=lib.mean(r['outside'] for r in seq[6:])-x['last'],
+                 net=sum(r['heat'] for r in seq[6:]),change=seq[-1]['room']-x['room_C'])
+        eligible=[r for r in weather if r['origin']+6*lib.HOUR<=t]
+        weather.append(x)
+        if len(eligible)<48:
+            continue
+        # The physical trajectory depends on weather. Refresh this historical
+        # weather fit once per day from labels that had already closed.
+        if len(eligible)==48 or not examples or t-examples[-1]['fit_at']>=24*lib.HOUR:
+            model=_h9_fit(eligible,wx_keys,'delta',50)
+            fit_at=t
+        x['fit_at']=fit_at
+        x['forecast_C']=x['last']+lib.clip(lib.linear(model,x),-3,3)
+        x.update(lib.simulate(seq[:6],[x['forecast_C']]*6,rc,True))
+        examples.append(x)
+    if len(examples)<96:
+        raise ValueError('short_history')
+    limits={k:[min(v[k] for v in examples),max(v[k] for v in examples)]
+            for k in ('room_C','room_change','outside_3h','forecast_C')}
+    return dict(version='8.0',trained_through=end.isoformat(),kalman=True,rc=rc,samples=len(examples),
+                limits=limits,weather=_h9_fit(weather,wx_keys,'delta',50),
+                energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
+                room=_h9_fit(examples,lib.ROOM,'change',40,672))
+
+def _h9_stats(rt,lib,lo,hi,period):
+    root,headers=rt._indoor_event._minus_ha_probe
+    body=dict(start_time=lo.isoformat(),end_time=hi.isoformat(),statistic_ids=lib.IDS,
+              period=period,types=['mean','min','max','state','change'])
+    with rt.g['requests'].post(root+'/api/services/recorder/get_statistics?return_response',
+            headers=headers,json=body,timeout=(3,12),allow_redirects=False) as res:
+        res.raise_for_status()
+        stats=res.json()['service_response']['statistics']
+    return {k:[item for item in stats[k] if lo<=lib.utc(item['start'])<hi] for k in lib.IDS}
+
+def _h9_live(rt,lib,end):
+    payload={}
+    for period in ('hour','5minute'):
+        tab=payload[period]={k:[] for k in lib.IDS}
+        for j in range(7,0,-1):
+            lo=end-j*lib.HOUR
+            block=_h9_stats(rt,lib,lo,lo+lib.HOUR,period)
+            for k in lib.IDS:
+                tab[k].extend(block[k])
+    return lib.parse(payload,end)
+
+def _h9_history(rt,lib,end):
+    # Independent daily reads with a pre-roll. Do not mix meter states across requests.
+    valid={}
+    for day in range(30):
+        hi=end-day*24*lib.HOUR
+        lo=hi-30*lib.HOUR
+        tab=_h9_stats(rt,lib,lo,hi,'hour')
+        for j in range(24):
+            close=hi-j*lib.HOUR
+            try:
+                # A continuous valid 6 h block is needed for either side of a training pair.
+                block=lib.from_recorder(tab,close)
+                for r in block:
+                    t=lib.utc(r['start'])
+                    fact=lib.one(tab,lib.SENSORS['compressor'],t,lib.HOUR)
+                    r.update(low=fact['min'],high=fact['max'],curve=lib.one(tab,lib.CURVE,t,lib.HOUR)['mean'],
+                             twi=lib.one(tab,lib.WATER,t,lib.HOUR)['mean'])
+                lib.inputs(close,block)
+            except (KeyError,ValueError,TypeError):
+                continue
+            for r in block:
+                valid[lib.utc(r['start'])]=r
+        time.sleep(.25)
+    return valid
+
+class _H9Pilot(_LocalCHLease):
+    """Single writer of temporary CH adjustments, alongside the existing Auto owner."""
+    DURATION=1800
+    FLOOR=19.8
+    PLUS_CEILING=21.5
+    def __init__(self,rt):
+        self.rt=rt
+        self.path=rt.resume_path.with_name('.adaptive-v9-pilot-1.json')
+        self.born=time.monotonic()
+        self.last_probe=-1e9
+        self.airwell=None
+        self.until=self.sent=self.next_try=self.retries=0
+        self.since=self.prev=self.context=None
+        self.forecast=None
+        self.fit_state='warmup'
+        self.last_idle=self.start_cycle=None
+        self.last_log=None
+        self.last_stamp=-1
+        self.reason='startup'
+        self.blocked=False
+        if self.path.is_symlink():
+            raise ValueError('journal')
+        self.row=dict(version=1,done=True,trials=[],since=time.time())
+        if self.path.exists():
+            if self.path.stat().st_size>128*1024:
+                raise ValueError('journal_size')
+            self.row=json.loads(self.path.read_text())
+        r=self.row
+        if (r.get('version')!=1 or type(r.get('done'))!=bool or not isinstance(r.get('trials'),list)
+                or not _ac03_num(r.get('since')) or (not r['done'] and
+                (r.get('sign') not in (-1,1) or type(r.get('base'))!=int or not 27<=r['base']<=30
+                 or not _ac03_num(r.get('start')) or not _ac03_num(r.get('room'))))):
+            raise ValueError('journal_data')
+        self.state='observe' if r['done'] else 'return'
+        self.last_return=None
+        if not r['done']:
+            self.reason='startup_recovery'
+        self.disabled=bool(r.get('disabled'))
+        self.outcome=None
+
+    def status(self):
+        f=self.forecast or {}
+        row=self.row
+        return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
+                    room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
+                    final_room=f.get('final'),pairs=f.get('n'),trials=len(row['trials']),
+                    sign=row.get('sign'),base=row.get('base'),confirmed=row.get('confirmed'),
+                    return_ack=row.get('return_ack'),restored=row.get('restored'),
+                    last=row['trials'][-1] if row['trials'] else None,
+                    remaining=max(0,int(self.until-time.monotonic())) if self.state in ('confirm','active') else 0)
+
+    def forecasts(self):
+        # Never contend with the serial lock during database queries or learning.
+        weights=None
+        previous=None
+        audit=[]
+        path=self.path.with_name('.adaptive-v9-forecasts-1.json')
+        if path.is_file() and not path.is_symlink():
+            try:
+                if path.stat().st_size<262144:
+                    loaded=json.loads(path.read_text())
+                    if isinstance(loaded,list) and all(isinstance(z,dict) and _ac03_num(z.get('start')) for z in loaded):
+                        audit=loaded[-168:]
+            except Exception:
+                pass
+        while True:
+            try:
+                now=time.time()
+                epoch=int(now//3600)*3600
+                if epoch==previous or now-epoch<360 or not hasattr(self.rt._indoor_event,'_minus_ha_probe'):
+                    time.sleep(20)
+                    continue
+                lib=_h9_library(self.rt.g['config']['HOMEASSISTANT']['insidesensor'])
+                end=lib.utc(epoch)
+                self.fit_state='loading'
+                rows,last=_h9_live(self.rt,lib,end)
+                if weights is None or end-lib.utc(weights['trained_through'])>=6*lib.HOUR:
+                    self.fit_state='refitting'
+                    weights=_h9_train(lib,_h9_history(self.rt,lib,end),end)
+                cfg=self.rt.curve_settings()
+                if not cfg or cfg['mode']!='manual':
+                    raise ValueError('mode')
+                table=_ac03_points(cfg['points'])
+                pred=lib.predict(end,rows,last,weights,table=table[-6:])
+                f=dict(start=epoch,issued=time.time(),q=pred['heat_kwh'],final=pred['room_final_hour_C'],
+                       n=weights['samples'],mean_out=pred['outdoor_forecast_C'],table=list(table),
+                       room=rows[-1]['room'],status=pred['status'])
+                previous_rows=[r for r in audit if r['start']==epoch-21600]
+                for r in previous_rows:
+                    r.update(actual_kwh=sum(z['heat'] for z in rows),actual_room=rows[-1]['room'],
+                             actual_liw=sum(z['electric'] for z in rows))
+                    if _ac03_num(r.get('q')):
+                        r['error_kwh']=r['q']-r['actual_kwh']
+                        self.outcome={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
+                audit=[z for z in audit if z['start']!=epoch][-167:]+[f]
+                if path.is_symlink():
+                    raise ValueError('path')
+                fd,tmp=tempfile.mkstemp(dir=str(path.parent),prefix='.v9-audit-')
+                try:
+                    with os.fdopen(fd,'w') as stream:
+                        json.dump(audit,stream,allow_nan=False)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp,path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                self.forecast=f
+                self.fit_state=pred['status']
+                previous=epoch
+            except Exception as exc:
+                self.forecast=None
+                self.fit_state='unavailable_'+type(exc).__name__
+                time.sleep(300)
+
+    def base_ok(self,base,wall):
+        rt=self.rt
+        cfg=rt.curve_settings()
+        outside=rt.fresh_room_sensor('outtemp',wall)
+        if not cfg or cfg['mode']!='manual' or outside is None:
+            return False
+        pts=_ac03_points(cfg['points'])
+        return pts==tuple(map(float,rt.g['hcman'])) and pts[_ac03_raw_band(outside)]==base
+
+    def choose(self,s,base,room,wall):
+        f=self.forecast
+        if self.fit_state!='shadow' or not f or f['status']!='shadow' or not 0<=wall-f['start']<=4500 or not 0<=wall-f['issued']<=3900:
+            return 0,'forecast_unavailable'
+        if (tuple(f['table'])!=tuple(map(float,self.rt.g['hcman'])) or not 27<=base<=30
+                or not 0<f['q']<=36 or not 16<=f['final']<=25 or abs(room-f['room'])>1):
+            return 0,'unsupported_conditions'
+        if min(s.hz,s.requested_hz)<32:
+            return 0,'protect_modulation'
+        # Match only similar starts. A bad comfort response vetoes repeats.
+        sign=0
+        if room>=self.FLOOR+.8 and f['final']>=self.FLOOR+.5 and f['q']/6<=2.9 and s.supply_temp>=base+.5:
+            sign=-1
+        elif room<self.FLOOR+.4 and f['final']<self.FLOOR+.4 and f['q']/6>=2 and s.supply_temp<=base+1:
+            sign=1
+        if not sign:
+            return 0,'hold'
+        recent=[r for r in self.row['trials'] if r['sign']==sign and abs(r['base']-base)<=1 and 0<=wall-r['start']<86400]
+        if any(r['reason']=='comfort' or r['duration']<300 for r in recent):
+            return 0,'prior_adverse_response'
+        return sign,'candidate'
+
+    def guard(self,s,base,room,wall,now):
+        r=self.rt
+        if (r.control!='auto' or r.fault is not None or r.resume_requested or r.resume_error
+                or not r._band6_site_matches() or not s.heating or s.mode!='quiet' or not s.relay):
+            return 'owner_or_operation'
+        if not self.base_ok(base,wall) or not _LocalCHMinus.heater_off(self) or not _LocalCHMinus.airwell_clear(self,now):
+            return 'base_heater_airwell'
+        stamp=r.g.get('_temp_primary',{}).get('intemp',{}).get('ts')
+        if (room is None or not 15<=room<=26 or not _ac03_num(stamp)
+                or not 0<=wall-stamp<=(1800 if self.row['done'] else 3600)):
+            return 'room_missing'
+        if not 15<=min(s.hz,s.requested_hz) or max(s.hz,s.requested_hz)>45 or abs(s.hz-s.requested_hz)>3:
+            return 'cycle_or_frequency'
+        if not 15<=s.return_temp<=base+2 or not s.return_temp<=s.supply_temp<base+4:
+            return 'water'
+        if not self.row['done']:
+            sign=self.row['sign']
+            if sign<0 and (room<=self.FLOOR+.4 or room<=self.row['room']-.299):
+                return 'comfort'
+            if sign>0 and (room>=self.PLUS_CEILING or room>=self.row['room']+.299):
+                return 'comfort'
+            if sign<0 and s.supply_temp<base-1.5:
+                return 'supply_shortfall'
+        return None
+
+    def close(self,result,wall,room):
+        row=self.row
+        start=row.get('confirmed')
+        rec=dict(start=row['start'],base=row['base'],sign=row['sign'],room=row['room'],end_room=room,
+                 duration=round(max(0,(row.get('triggered') or wall)-start)) if start else 0,
+                 reason=row.get('cause',result),result=result,q=row.get('q'),final=row.get('final'),
+                 ack=row.get('command_ack'),confirmed=start,return_ack=row.get('return_ack'),
+                 restored=wall if result=='base_confirmed' else None)
+        stop=result not in ('base_confirmed','native_base','preflight_changed')
+        self.save(dict(row,done=True,disabled=stop,ended=wall,restored=rec['restored'],
+                       trials=(row['trials']+[rec])[-32:]))
+        self.disabled=stop
+        self.since=self.start_cycle=self.last_idle=None
+        self.change('observe',result)
+
+    def back(self,cause,wall):
+        self.change('return',cause)
+        if not self.row.get('cause'):
+            self.row=dict(self.row,cause=cause,triggered=wall)
+            try:
+                self.save(self.row)
+            except Exception:
+                self.blocked=True
+
+    def command(self,target,now,restore=False):
+        r=self.rt
+        self.sent=now
+        if restore:
+            self.retries+=1
+            self.next_try=now+min(300,35*2**min(4,self.retries-1))
+        r.learning.cancel()
+        r.learning_before=None
+        r.reg.reset()
+        _,ok=r.g['new_tempchange']('heat',target,'1')
+        if ok is True:
+            key='return_ack' if restore else 'command_ack'
+            self.row=dict(self.row,**{key:time.time()})
+            self.save(self.row)
+        else:
+            self.back('missing_ack',time.time())
+
+    def step(self,now,wall):
+        if not self.row['done'] and self.state!='return' and (
+                now>=self.until or not 0<=wall-self.row['start']<self.DURATION-15):
+            self.back('timeout',wall)
+        try:
+            s,base,stamp=self.safe_sample(now)
+        except Exception:
+            self.since=self.start_cycle=self.last_idle=None
+            if self.row['done']:
+                self.reason='telemetry_or_priority'
+            else:
+                self.back('telemetry_or_priority',wall)
+            return
+        room=self.rt.fresh_room_sensor('intemp',wall)
+        if self.row['done']:
+            if self.disabled or self.blocked:
+                self.reason='locked'
+                return
+            if s.hz==s.requested_hz==0:
+                self.last_idle=now
+                self.start_cycle=None
+            elif min(s.hz,s.requested_hz)>0 and self.last_idle is not None:
+                if 0<=now-self.last_idle<=45:
+                    self.start_cycle=now
+                self.last_idle=None
+            if (self.start_cycle is None or not 0<=now-self.start_cycle<=900 or now-self.born<600
+                    or wall-self.row.get('ended',0)<21600 or len(self.row['trials'])>=12
+                    or not 0<=wall-self.row['since']<7*86400 or s.target!=base):
+                self.since=None
+                self.reason='wait_start_cooldown_or_limit'
+                return
+            why=self.guard(s,base,room,wall,now)
+            sign,why=(0,why) if why else self.choose(s,base,room,wall)
+            if not sign:
+                self.since=None
+                self.reason=why
+                return
+            if self.since is None or self.context!=(base,sign) or now-self.prev>15:
+                self.since,self.context=now,(base,sign)
+            self.prev=now
+            self.reason='qualifying'
+            if now-self.since<180:
+                return
+            f=self.forecast
+            self.save(dict(version=1,since=self.row['since'],trials=self.row['trials'],done=False,
+                           start=wall,room=room,base=base,sign=sign,q=f['q'],final=f['final']))
+            self.change('return','prepared')
+            self.retries=self.next_try=self.sent=0
+            self.until=now+self.DURATION-15
+            if self.path.is_symlink() or json.loads(self.path.read_text())!=self.row:
+                self.blocked=True
+                raise ValueError('journal')
+            s2,b2,_=self.safe_sample(time.monotonic())
+            wall2=time.time()
+            room2=self.rt.fresh_room_sensor('intemp',wall2)
+            if (b2!=base or s2.target!=base or room2!=room or self.guard(s2,b2,room2,wall2,time.monotonic())
+                    or self.choose(s2,b2,room2,wall2)[0]!=sign or time.monotonic()-now>2):
+                self.close('preflight_changed',wall2,room2)
+                return
+            self.change('confirm','issued')
+            self.command(base+sign,now)
+            return
+        if stamp<=self.sent or stamp<=self.last_stamp:
+            return
+        self.last_stamp=stamp
+        owned=self.row['base']+self.row['sign']
+        if s.target!=owned:
+            if now-self.sent<30 and self.state=='confirm':
+                return
+            if now-self.sent<12:
+                return
+            if s.target==base and self.base_ok(base,wall):
+                good=all(self.row.get(k) for k in ('command_ack','confirmed','return_ack'))
+                self.close('base_confirmed' if good else 'native_base',wall,room)
+            else:
+                self.close('external_target',wall,room)
+            return
+        if base==owned and self.base_ok(base,wall):
+            self.close('native_base',wall,room)
+            return
+        if self.state!='return':
+            why='curve_changed' if base!=self.row['base'] else self.guard(s,base,room,wall,now)
+            if why:
+                self.back(why,wall)
+            elif self.row.get('command_ack'):
+                if not self.row.get('confirmed'):
+                    self.save(dict(self.row,confirmed=wall))
+                self.change('active','confirmed')
+                return
+            else:
+                self.back('missing_ack',wall)
+        if self.state=='return' and now>=self.next_try:
+            if (self.rt.control!='auto' or self.rt.fault or not self.base_ok(base,wall)
+                    or not _LocalCHMinus.heater_off(self)):
+                self.reason='wait_safe_restore'
+                return
+            self.reason='await_restore'
+            self.command(base,now,True)
+
+    def run(self):
+        while True:
+            try:
+                _LocalCHMinus.poll_airwell(self,time.monotonic())
+                with self.rt.lock,self.rt.serial_lock:
+                    self.step(time.monotonic(),time.time())
+            except Exception as exc:
+                self.since=None
+                if self.row['done']:
+                    self.reason='guard_'+type(exc).__name__
+                else:
+                    self.back('recovery_'+type(exc).__name__,time.time())
+            try:
+                mark=(self.state,self.reason,self.fit_state)
+                if mark!=self.last_log:
+                    self.rt.g['logging'].info('ADAPTIVE_V9 %s',json.dumps(self.status(),allow_nan=False))
+                    self.last_log=mark
+            except Exception:
+                pass
+            time.sleep(3)
+
+def _h9_start(rt):
+    if getattr(rt,'_h9_started',False):
+        return
+    rt._h9_started=True
+    try:
+        job=_H9Pilot(rt)
+        rt._h9_pilot=job
+        threading.Thread(target=job.run,name='Adaptive-CH-v9',daemon=True).start()
+        threading.Thread(target=job.forecasts,name='Adaptive-fit-v9',daemon=True).start()
+    except Exception:
+        rt.g['logging'].exception('ADAPTIVE_V9 startup failed')
+
+def _h9_report(rt):
+    try:
+        return rt._h9_pilot.status()
+    except Exception:
+        return dict(state='unavailable')
