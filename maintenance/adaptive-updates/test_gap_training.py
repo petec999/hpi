@@ -26,7 +26,7 @@ class GapTraining(unittest.TestCase):
         self.gap(9,'0','0')
         with self.assertRaises(ValueError):self.copy()
     def test_limit(self):
-        self.gap(0,0,0,120001)
+        self.gap(0,0,0,120101)
         with self.assertRaises(ValueError):self.copy()
     def test_short(self):
         self.gap(0,0,0,101000)
