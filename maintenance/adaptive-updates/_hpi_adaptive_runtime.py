@@ -5272,7 +5272,7 @@ def _h9_hourly_duty_predict(lib,end,rows,wx,table,model):
                 expected_stops=lib.clip(lib.linear(model['count'],x),0,24),quality='hourly_model',
                 duration_n=model['duration_n'],count_n=model['count_n'],write_authorized=False)
 
-def _h9_weather_snapshot(rt,lib,end):
+def _h9_weather_snapshot(rt,lib,end,anchor=None):
     """Read the actual HA hourly forecast. Do not invent a historical issue time."""
     root,headers=rt._indoor_event._minus_ha_probe
     req=rt.g['requests']
@@ -5290,8 +5290,20 @@ def _h9_weather_snapshot(rt,lib,end):
     needed={end+i*lib.HOUR for i in range(7)}
     rows=[dict(datetime=lib.utc(z['datetime']).isoformat(),temperature=z['temperature']) for z in raw
           if lib.utc(z['datetime']) in needed]
+    # HA normally returns t+1 ... t+6, not the already-started hour t.
+    # Only repair that specific boundary from the preceding fully observed
+    # local hour. It is an estimate of the boundary, not a provider forecast.
+    anchor_info=None
+    stamps=[lib.utc(z['datetime']) for z in rows]
+    if (len(stamps)==6 and set(stamps)==needed-{end}
+            and isinstance(anchor,dict) and lib.utc(anchor['start'])==end-lib.HOUR
+            and _ac03_num(anchor.get('outside')) and -40<=anchor['outside']<=45):
+        rows.append(dict(datetime=end.isoformat(),temperature=anchor['outside']))
+        anchor_info=dict(source='previous_completed_local_hour_mean',
+                         start=anchor['start'],temperature=anchor['outside'])
     snap=dict(available_by=lib.utc(now).isoformat(),issued_at=lib.utc(now).isoformat(),
-              forecast=rows,unit='°C',entity=entity)
+              forecast=sorted(rows,key=lambda z:z['datetime']),unit='°C',entity=entity,
+              origin_anchor=anchor_info)
     # Reject incomplete and duplicate boundaries, and genuinely late issues.
     lib.weather(end,{},None,snap)
     return snap
@@ -5317,9 +5329,53 @@ def _h9_regime_bias(audit,epoch,source):
                 proposed_kwh=correction(errs) if errs else 0.,
                 applied_kwh=correction(errs) if allowed else 0.)
 
+def _h9_load_reference(lib,rows,wx):
+    """Causal observational reference: recent measured net heat times degree-load ratio.
+    No future measured temperatures, no assumed compressor duty or control authority.
+    """
+    if len(rows)!=6 or len(wx)!=6 or any(not _ac03_num(r.get(k)) for r in rows
+            for k in ('heat','room','outside','electric','airwell')):return None
+    if any(r['electric']<=0 or not 0<=r['airwell']<.04 for r in rows):return None
+    if any(not _ac03_num(w) for w in wx):return None
+    persistence=sum(r['heat'] for r in rows)
+    recent=2*sum(r['heat'] for r in rows[-3:])
+    room=lib.mean(r['room'] for r in rows)
+    old=lib.mean(max(3.,room-r['outside']) for r in rows)
+    future=lib.mean(max(3.,room-w) for w in wx)
+    ratio=lib.clip(future/old,.7,1.4)
+    if not 0<persistence<=36:return None
+    return dict(persistence_kwh=persistence,recent3_kwh=recent,
+                degree_ratio=ratio,degree_load_kwh=lib.clip(persistence*ratio,.01,36.),
+                prior_outside_C=lib.mean(r['outside'] for r in rows),
+                forecast_outside_C=lib.mean(wx),write_authorized=False)
+
+def _h9_load_validation(audit,epoch,source):
+    """Prospective comparison only, nonoverlapping completed same-source issues.
+    Do not train or score with an outcome that was unavailable at issue time.
+    """
+    eligible=[]
+    for r in sorted(audit,key=lambda z:z['start']):
+        m=r.get('regime_forecast') or {}
+        ref=m.get('load_reference') or {}
+        if (m.get('weather_source')!=source or r['start']+21600>epoch
+                or not all(_ac03_num(v) for v in (r.get('actual_kwh'),r.get('actual_liw'),
+                    m.get('uncalibrated_kwh'),ref.get('degree_load_kwh'),ref.get('persistence_kwh')))
+                or r['actual_liw']<=0):continue
+        if eligible and r['start']-eligible[-1][0]<21600:continue
+        eligible.append((r['start'],abs(r['actual_kwh']-m['uncalibrated_kwh']),
+            abs(r['actual_kwh']-ref['degree_load_kwh']),abs(r['actual_kwh']-ref['persistence_kwh'])))
+    eligible=eligible[-24:]
+    n=len(eligible)
+    mae=[sum(r[i] for r in eligible)/n if n else None for i in (1,2,3)]
+    # Only the weather-anchored observational view may choose this reference.
+    # Require improvement versus both the thermal and persistence baselines.
+    enabled=source=='ha_hourly' and n>=12 and mae[1]<.9*min(mae[0],mae[2])
+    return dict(samples=n,thermal_mae=mae[0],degree_load_mae=mae[1],
+                persistence_mae=mae[2],enabled=enabled,write_authorized=False)
+
 def _h9_weather_regime(rt,lib,end,rows,last,weights,table,regime,audit,base):
     try:
-        snap=_h9_weather_snapshot(rt,lib,end)
+        snap=_h9_weather_snapshot(rt,lib,end,rows[-1])
         reason=None
     except Exception as exc:
         snap=None
@@ -5344,9 +5400,16 @@ def _h9_weather_regime(rt,lib,end,rows,last,weights,table,regime,audit,base):
         duty=_h9_hourly_duty_predict(lib,end,rows,wx,table,getattr(rt._h9_pilot,'_hourly_duty_weights',None))
     except (AttributeError,ValueError,KeyError,ArithmeticError):
         duty=None
+    reference=_h9_load_reference(lib,rows,wx)
+    validation=_h9_load_validation(audit,int(end.timestamp()),source)
+    use_reference=bool(reference and validation['enabled'])
+    selected=reference['degree_load_kwh'] if use_reference else q_cal
     return dict(model='v11-weather-hourly',status='hourly_estimate',quality='hourly_validated',
-                start=int(end.timestamp()),issued=time.time(),uncalibrated_kwh=q,net_kwh=q_cal,
-                mean_kw=q_cal/6,final_room=pred['raw_room_C'],weather_source=source,
+                load_reference=reference,load_validation=validation,
+                selected_model='degree_load' if use_reference else 'thermal',
+                thermal_weather_kwh=q_cal,
+                start=int(end.timestamp()),issued=time.time(),uncalibrated_kwh=q,net_kwh=selected,
+                mean_kw=selected/6,final_room=pred['raw_room_C'],weather_source=source,
                 weather_reason=reason,weather_snapshot=snap,outside_hourly=wx,
                 curve_hourly=_h9_regime_curve(lib,wx,table),bias=bias,domain=pred['status'],
                 regime_candidate=alt,duty_model=duty,off_minutes=duty['off_minutes'] if duty else None,
@@ -5362,7 +5425,8 @@ def _h11_hourly(base):
     if not isinstance(f,dict) or f.get('start')!=base.get('start') or f.get('write_authorized') is not False:return None
     if not _ac03_num(f.get('net_kwh')) or not 0<f['net_kwh']<=36:return None
     return dict(f,components=dict(thermal_kwh=base.get('q'),weather_kwh=f['uncalibrated_kwh'],
-                                  calibration_kwh=f['bias']['applied_kwh']))
+                                  calibration_kwh=f['bias']['applied_kwh'],
+                                  selected_model=f.get('selected_model','thermal')))
 
 def _h9_room_history_fill(lib, rows, lo, hi, period, spans):
     """Fill absent room means only from complete, known historical HA states.
@@ -5605,9 +5669,16 @@ def _h9_hourly_outcome(r):
     hourly=r.get('regime_forecast')
     if not hourly or not all(_ac03_num(x) for x in (hourly.get('net_kwh'),r.get('actual_kwh'),r.get('actual_liw'))) or r['actual_liw']<=0:
         return None
-    return dict(start=r['start'],predicted_kwh=hourly['net_kwh'],actual_kwh=r['actual_kwh'],
+    result=dict(start=r['start'],predicted_kwh=hourly['net_kwh'],actual_kwh=r['actual_kwh'],
          error_kwh=round(hourly['net_kwh']-r['actual_kwh'],5),issued=hourly['issued'],
          weather_source=hourly['weather_source'],quality='hourly_validated',write_authorized=False)
+    ref=hourly.get('load_reference') or {}
+    for key in ('degree_load_kwh','persistence_kwh'):
+        if _ac03_num(ref.get(key)):
+            result[key]=ref[key]
+            result[key.replace('_kwh','_error_kwh')]=round(ref[key]-r['actual_kwh'],5)
+    result['selected_model']=hourly.get('selected_model','thermal')
+    return result
 
 def _h9_outcome(rt,r):
     base={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
