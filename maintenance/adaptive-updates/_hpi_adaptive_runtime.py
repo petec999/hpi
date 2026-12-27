@@ -5543,7 +5543,7 @@ class _H9Pilot(_LocalCHLease):
                 pred=lib.predict(end,rows,last,weights,table=table[-6:])
                 f=dict(start=epoch,issued=time.time(),q=pred['heat_kwh'],final=pred['room_final_hour_C'],
                        n=weights['samples'],mean_out=pred['outdoor_forecast_C'],table=list(table),
-                       room=rows[-1]['room'],status=pred['status'])
+                       room=rows[-1]['room'],status=pred['status'],prev_heat=sum(z['heat'] for z in rows))
                 previous_rows=[r for r in audit if r['start']==epoch-21600]
                 for r in previous_rows:
                     r.update(actual_kwh=sum(z['heat'] for z in rows),actual_room=rows[-1]['room'],
@@ -5987,6 +5987,80 @@ def _h10_lib():
                    expected_stops=max(0,score(weights['count'],x)))
         # Energy adjustment is evaluated separately and never used by the controller.
         return out
+    def idle_copy(trace,t):
+        """Estimate only bounded idle restart signatures on a private copy."""
+        lo=t-6*H
+        rows=[list(s.cut(lo,t)) for s in trace.s]
+        gaps=[]
+        for i,seq in enumerate(rows):
+            for j,(a,b,v) in enumerate(seq):
+                if v not in (None,'unknown','unavailable'):continue
+                if j==0 or j+1==len(seq) or b>t-20*M:
+                    raise ValueError('edge or recent gap')
+                left,right=seq[j-1][2],seq[j+1][2]
+                if i<5 and not (num(left) and num(right)):raise ValueError('unbounded')
+                if i in (1,2):
+                    if abs(left-right)>.5:raise ValueError('water changed')
+                elif left!=right or (i==0 and left!=0) or (i>=5 and
+                        (v!='unavailable' or left!=['off','off','on','quiet','0'][i-5])):
+                    raise ValueError('unsafe boundaries')
+                gaps.append((a,b,i,j,left))
+        anchors=[g for g in gaps if g[2]==0]
+        if not 1<=len(anchors)<=2:raise ValueError('restart count')
+        log=[]
+        for a,b,_,_,_ in anchors:
+            group=[g for g in gaps if abs(g[0]-a)<=10000]
+            channels={g[2] for g in group}
+            start=min(g[0] for g in group)
+            end=max(g[1] for g in group)
+            if (b-a>20000 or end-start>45000 or len(group)!=len(channels)
+                    or not {0,3,4,5,6,7,8,9}<=channels or start-M<lo
+                    or (log and start-log[-1]['end_ms']<2*M)):
+                raise ValueError('restart signature')
+            for u,v,i,j,left in group:
+                if i!=7:rows[i][j]=(u,v,left)  # FLimit is never synthesized
+            log.append(dict(start_ms=start,end_ms=end,fact_gap_s=(b-a)/1000,channels=sorted(channels)))
+        copy=Trace(rows)
+        for event in log:
+            a,b=event['start_ms']-M,event['end_ms']+M
+            if not (copy.hz.const(a,b,0) and copy.flags[3].const(a,b,'quiet')
+                    and copy.curve.const(a,b,copy.curve.at(a))):
+                raise ValueError('unstable idle')
+        copy.six(t)
+        return copy,log
+
+    def cycle_estimate(tr,t,out,prev):
+        # Exclude left/right censored segments from duration estimates.
+        runs=[]
+        for a,b,hz in tr.hz.numeric(t-6*H,t):
+            if runs and runs[-1][0]==(hz>0):runs[-1][1]+=(b-a)/M
+            else:runs.append([hz>0,(b-a)/M])
+        on,off=([d for state,d in runs[1:-1] if state==s] for s in (True,False))
+        x=out['features_v10']
+        q=out['experimental_kwh']
+        minutes=out['off_minutes']
+        count=out['expected_stops']
+        adjusted=False
+        if on and off and min(on+off)>=5:
+            cycles=360/(sum(on)/len(on)+sum(off)/len(off))
+            count=(count+cycles)/2
+            adjusted=True
+        active=360-x['off']
+        if active>=90 and num(prev) and prev>0 and 1<=60*prev/active<=10:
+            minutes=(minutes+max(0,360-q*active/prev))/2
+            adjusted=True
+        return dict(heat_kwh=q,off_minutes=minutes,expected_stops=count,adjusted=adjusted)
+
+    def preview(base,tr,w,out,prev):
+        events=[]
+        t=ms(base['start'])
+        if out['pulse_status']=='v9_only':
+            tr,events=idle_copy(tr,t)
+            out=enrich(base,tr,w)
+        if out['pulse_status']!='shadow':raise ValueError('excluded')
+        est=cycle_estimate(tr,t,out,prev)
+        return dict(start=base['start'],quality='estimated_idle' if events else 'observed_inputs',
+                    write_authorized=False,training_allowed=False,gaps=events,**est)
     return SimpleNamespace(**locals())
 
 def _h10_fit(rows,keys,y,alpha):
@@ -6339,10 +6413,12 @@ class _H10Shadow:
             return
         hour=now//3600*3600
         f=pilot.forecast
+        if self.summary.get('preview_hour')!=hour:
+            self.publish(preview_hour=hour,preview=None)
         if not f or f['start']!=hour or f['status']!='shadow' or pilot.fit_state!='shadow':
-            self.publish(status='base_'+pilot.fit_state,forecast=None)
+            self.publish(status='base_'+pilot.fit_state,forecast=None,preview=None)
         elif 'off' not in w:
-            self.publish(status='few_windows',forecast=None)
+            self.publish(status='few_windows',forecast=None,preview=None)
         elif (self.summary.get('forecast') or {}).get('start')!=hour and now>=self.next_forecast:
             self.next_forecast=now+300
             try:
@@ -6361,8 +6437,15 @@ class _H10Shadow:
                         if not canonical or canonical['status']!='complete':raise ValueError('invalid unified forecast')
                         self.record([('joined',hour,joined),('v10_features',hour,out['features_v10']),
                                      ('v11_forecast',hour,canonical)])
-                self.publish(status=out['pulse_status'],forecast=forecast,detail=out.get('reason_v10'))
-            except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None)
+                try:
+                    preview=p.preview(base,tr,w,out,f.get('prev_heat'))
+                except Exception as exc:
+                    preview=dict(quality='excluded',reason=str(exc)[:100],write_authorized=False)
+                detail=out.get('reason_v10')
+                if preview['quality']=='estimated_idle':
+                    detail='short_idle_gaps_estimated_preview_only'
+                self.publish(status=out['pulse_status'],forecast=forecast,detail=detail,preview=preview)
+            except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None,preview=None)
         # Allow Recorder to settle. Report issue time so late observations are identifiable.
         # Leave headroom for clock skew between Recorder and the controller.
         hi=(int(time.time())-30)*1000

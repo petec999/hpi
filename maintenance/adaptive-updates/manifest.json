@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 unified thermal and modulation forecast, single bounded actuator, legacy archive and guards preserved",
-  "main_sha256": "c95120a1160c45e652ca07c1ea0900783c51f00b0d31925eda86533a462a5551",
+  "description": "V11 idle restart preview and cycle estimates, unchanged actuator and strict eligibility",
+  "main_sha256": "15868ab82b384432cf45dd5df79187090e947bd6e86cd092d980eb3ee03abddf",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "2f2f33cadbb6f651643484ce05667f871d92a88d3cd67c7029b7c38f52111242",
-      "new_sha256": "2e407cefb96ddb3e5325e5616ca9f5c536ad392f2bcf255f5e99c741bbaea686"
+      "old_sha256": "2e407cefb96ddb3e5325e5616ca9f5c536ad392f2bcf255f5e99c741bbaea686",
+      "new_sha256": "d045372d6c658736fe7838f3265d8f65e0f84fabbe19c306aac82352484f398a"
     }
   ]
 }
