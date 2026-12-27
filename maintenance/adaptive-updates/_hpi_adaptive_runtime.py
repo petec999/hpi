@@ -4876,7 +4876,14 @@ def _h9_library(room_id):
         q7=q*(1+factor)-3*phase
         if q7<=0 or not math.isfinite(q7):raise ValueError('Błędny bilans')
         flags=[k for k,(lo,hi) in weights['limits'].items() if not lo<=x[k]<=hi]
-        return dict(start=t.astimezone(ZONE).isoformat(),end=(t+6*HOUR).astimezone(ZONE).isoformat(),
+        # Dimensionless distance beyond the observed ranges. Not a probability.
+        gaps={}
+        for k in flags:
+            lo,hi=weights['limits'][k]
+            delta=max(lo-x[k],x[k]-hi)
+            gaps[k]=dict(value=x[k],low=lo,high=hi,excess=delta,
+                         relative=delta/max(hi-lo,0.1))
+        return dict(extrapolation=gaps,start=t.astimezone(ZONE).isoformat(),end=(t+6*HOUR).astimezone(ZONE).isoformat(),
                     status='out_of_domain' if flags else 'shadow',out_of_range=flags,
                     heat_kwh=None if flags else q7,raw_kwh=q7,mean_kw=None if flags else q7/6,
                     room_final_hour_C=None if flags else end_room,raw_room_C=end_room,
@@ -5098,6 +5105,22 @@ def _h9_library(room_id):
     return SimpleNamespace(**locals())
 
 # V9: no hardcoded meter values or household regression coefficients.
+def _h9_domain(pred,start,issued):
+    if pred.get('status')!='out_of_domain':return None
+    gaps=pred['extrapolation']
+    if not gaps or not all(_ac03_num(pred.get(k)) for k in ('raw_kwh','raw_room_C')):return None
+    return dict(start=start,issued=issued,quality='extrapolated',write_authorized=False,
+                net_kwh=pred['raw_kwh'],mean_kw=pred['raw_kwh']/6,final_room=pred['raw_room_C'],
+                support=1/(1+sum(g['relative'] for g in gaps.values())),gaps=gaps)
+
+def _h9_score_domain(r):
+    d=r.get('domain_preview')
+    if not d or r.get('status')!='out_of_domain' or d.get('start')!=r['start']:return None
+    if not all(_ac03_num(v) for v in (r.get('actual_kwh'),r.get('actual_liw'),d.get('net_kwh'))) or r['actual_liw']<=0:return None
+    return dict(start=r['start'],issued=d['issued'],predicted_kwh=d['net_kwh'],
+                actual_kwh=r['actual_kwh'],error_kwh=d['net_kwh']-r['actual_kwh'],
+                quality='extrapolated',write_authorized=False)
+
 def _h9_fit(rows, features, label, alpha, half=None):
     """Standardised ridge regression, positive regularisation, only completed rows."""
     n=len(rows)
@@ -5158,7 +5181,7 @@ def _h9_train(lib,hours,end):
         raise ValueError('short_history')
     limits={k:[min(v[k] for v in examples),max(v[k] for v in examples)]
             for k in ('room_C','room_change','outside_3h','forecast_C')}
-    return dict(version='8.0',trained_through=end.isoformat(),kalman=True,rc=rc,samples=len(examples),
+    return dict(recent_origins=[int(v['origin'].timestamp()) for v in examples[-24:]],version='8.0',trained_through=end.isoformat(),kalman=True,rc=rc,samples=len(examples),
                 limits=limits,weather=_h9_fit(weather,wx_keys,'delta',50),
                 energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
                 room=_h9_fit(examples,lib.ROOM,'change',40,672))
@@ -5511,7 +5534,9 @@ class _H9Pilot(_LocalCHLease):
                     unified_forecast=canonical,authoritative_heat_kwh=canonical['net_kwh'] if canonical else None,
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),
                     heat_kwh=canonical['net_kwh'] if canonical else None,thermal_heat_kwh=f.get('q'),
-                    room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None),
+                    room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None) or
+                        dict(domain_preview=f.get('domain_preview'),domain_outcome=getattr(self,'domain_result',None),
+                             recent_origins=getattr(self,'recent_origins',[]),v10_preview=snapshot.get('v10_preview')),
                     decision=dict(mode='joint',algorithm='v11-unified',owner='v9',v10_authorizes_down=True,last=self.decision),
                     merged_archive=self.archive,merged_imported=self.imported,
                     merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
@@ -5562,6 +5587,7 @@ class _H9Pilot(_LocalCHLease):
                     self.archive='ready'
                     self._h10_history=(epoch,history)
                     self.pairs=weights['samples']
+                    self.recent_origins=weights.get('recent_origins',[])
                 self.fit_state='verifying'
                 try:
                     rows,last=_h9_live(self.rt,lib,end)
@@ -5581,6 +5607,8 @@ class _H9Pilot(_LocalCHLease):
                 f=dict(start=epoch,issued=time.time(),q=pred['heat_kwh'],final=pred['room_final_hour_C'],
                        n=weights['samples'],mean_out=pred['outdoor_forecast_C'],table=list(table),
                        room=rows[-1]['room'],status=pred['status'],prev_heat=sum(z['heat'] for z in rows))
+                preview=_h9_domain(pred,epoch,f['issued'])
+                if preview:f['domain_preview']=preview
                 ticks=[z['start'] for z in rows if z.get('loss_tick_removed')]
                 if ticks:f['loss_tick_hours']=ticks
                 previous_rows=[r for r in audit if r['start']==epoch-21600]
@@ -5592,6 +5620,12 @@ class _H9Pilot(_LocalCHLease):
                         self.outcome=_h9_outcome(self.rt,r)
                 # Retain revisions, including an earlier issue for the same hour.
                 items=[('v9',z['start'],z) for z in previous_rows]+[('v9',epoch,f)]
+                if preview:items.append(('domain_preview',epoch,preview))
+                for r in previous_rows:
+                    score=_h9_score_domain(r)
+                    if score:
+                        items.append(('domain_outcome',r['start'],score))
+                        self.domain_result=score
                 if self.outcome and self.outcome['start']==epoch-21600:
                     items.append(('outcome',epoch-21600,self.outcome))
                 _h9_ledger(self.rt,items)
@@ -6385,8 +6419,12 @@ def _h10_train(lib,p,history,tr,cut,augmented=False):
             if lib.utc('2026-12-25T15:00:00Z')<=when<lib.utc('2026-12-25T17:00:00Z'):continue
             table=lib.OLD if when<lib.utc('2026-12-25T15:00:00Z') else lib.CURRENT
             pred=lib.predict(when,[clean[u] for u in range(t-6*H,t,H)],last,baseline,table=table)
-            if pred['status']!='shadow':continue
-            q=pred['heat_kwh']
+            if pred['status']=='shadow':
+                q=pred['heat_kwh']
+            elif augmented and pred['status']=='out_of_domain':
+                q=pred['raw_kwh']
+                weights.setdefault('domain_origins',[]).append(t)
+            else:continue
             if augmented:
                 for i,a,b,v in gi+go:weights['repairs'][str(i)+':'+str(a)]=[b,v]
                 missing=sum(b-a for i,a,b,v in go if i==0)/p.M
@@ -6395,14 +6433,15 @@ def _h10_train(lib,p,history,tr,cut,augmented=False):
                 off=lower+missing/2
                 if missing:count=None
                 weights['origins'].append([t,len(gi),len(go),lower,lower+missing])
-            samples.append(dict(x,weather=pred['outdoor_forecast_C'],v9=q,
+            samples.append(dict(x,in_domain=pred['status']=='shadow',weather=pred['outdoor_forecast_C'],v9=q,
                 residual=sum(clean[u]['heat'] for u in range(t,t+6*H,H))-q,
                 actual_off=off,actual_count=count))
         except (ValueError,KeyError,ArithmeticError):continue
     keys='off stops recent_off boosts loaded water_gap flow_gap return_trend running recent_load weather v9'.split()
     counts=[r for r in samples if r['actual_count'] is not None]
-    if len(samples)>=12 and len(counts)>=12:
-        weights.update(residual=_h10_fit(samples,keys[:-1],'residual',100.),
+    energy_rows=[r for r in samples if r['in_domain']]
+    if len(energy_rows)>=12 and len(counts)>=12:
+        weights.update(residual=_h10_fit(energy_rows,keys[:-1],'residual',100.),
                        off=_h10_fit(samples,keys,'actual_off',25.),
                        count=_h10_fit(counts,keys,'actual_count',25.))
     weights['windows']=len(samples)
