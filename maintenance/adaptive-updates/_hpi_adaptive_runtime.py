@@ -4765,6 +4765,8 @@ def _h9_library(room_id):
                 if not num(v):
                     raise ValueError('Brak średniej '+key)
                 r[key] = v
+                if key=='room' and series[key][t].get('room_source')=='recorder_state_interval':
+                    r['room_source']='recorder_state_interval'
             for key in ('heat','gross','loss','electric','airwell'):
                 a = series[key].get(t-step,{}).get('state')
                 b = series[key].get(t,{}).get('state')
@@ -5124,6 +5126,55 @@ def _h9_train(lib,hours,end):
                 energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
                 room=_h9_fit(examples,lib.ROOM,'change',40,672))
 
+def _h9_room_history_fill(lib, rows, lo, hi, period, spans):
+    """Fill absent room means only from complete, known historical HA states.
+    No extrapolation across unknown/unavailable or missing intervals.
+    Existing numeric Recorder means and all other series remain untouched.
+    """
+    from datetime import timedelta
+    step=lib.HOUR if period=='hour' else timedelta(minutes=5)
+    tab={}
+    for row in rows:
+        t=lib.utc(row['start'])
+        if t in tab or lib.utc(row['end'])!=t+step:
+            raise ValueError('invalid room statistics')
+        tab[t]=row
+    history=[]
+    for row in spans:
+        a,b=lib.utc(row['start']),lib.utc(row['end'])
+        if not lo<=a<=b<=hi or (history and a<history[-1][1]):
+            raise ValueError('invalid room history')
+        if a==b:
+            continue
+        try:
+            v=float(row['state'])
+        except (ValueError,TypeError):
+            v=None
+        if not lib.num(v) or not -40<=v<=80:
+            v=None
+        history.append((a,b,v))
+    t=lo
+    while t+step<=hi:
+        if not lib.num(tab.get(t,{}).get('mean')):
+            cursor=t
+            area=0.
+            for a,b,v in history:
+                if b<=cursor:
+                    continue
+                if a>cursor or v is None:
+                    break
+                stop=min(t+step,b)
+                area+=v*(stop-cursor).total_seconds()
+                cursor=stop
+                if cursor==t+step:
+                    tab[t]=dict(start=t.isoformat(),end=cursor.isoformat(),
+                                mean=area/step.total_seconds(),
+                                room_source='recorder_state_interval')
+                    break
+        t+=step
+    return [tab[t] for t in sorted(tab)]
+
+
 def _h9_stats(rt,lib,lo,hi,period,*,historical=False):
     root,headers=rt._indoor_event._minus_ha_probe
     body=dict(start_time=lo.isoformat(),end_time=hi.isoformat(),statistic_ids=lib.IDS,
@@ -5136,9 +5187,29 @@ def _h9_stats(rt,lib,lo,hi,period,*,historical=False):
     # An empty series makes the existing validators reject only affected windows.
     if not isinstance(stats,dict) or not any(k in stats for k in lib.IDS):
         raise ValueError('no_statistics')
+    stats={k:[item for item in stats.get(k,[]) if lo<=lib.utc(item['start'])<hi] for k in lib.IDS}
+    room_id=lib.SENSORS['room']
+    expected=int((hi-lo).total_seconds()/(3600 if period=='hour' else 300))
+    room_rows=stats[room_id]
+    if len(room_rows)!=expected or any(not lib.num(r.get('mean')) for r in room_rows):
+        # Read only one sensor and only the requested historical range. The
+        # service includes the state at the left boundary if it is known.
+        try:
+            body=dict(entity_id=[room_id],start_time=lo.isoformat(),end_time=hi.isoformat(),
+                      allow_truncation=False)
+            with rt.g['requests'].post(root+'/api/services/recorder/get_history?return_response',
+                    headers=headers,json=body,timeout=(3,12),allow_redirects=False) as res:
+                res.raise_for_status()
+                raw=res.json()['service_response']
+            if raw.get('truncated'):
+                raise ValueError('truncated room history')
+            stats[room_id]=_h9_room_history_fill(lib,room_rows,lo,hi,period,raw['history'][room_id])
+        except (ValueError,KeyError,TypeError,OSError):
+            # Leave gaps untouched; existing validators reject those windows.
+            pass
     if not historical and any(not stats.get(k) for k in lib.IDS):
         raise ValueError('incomplete_live_statistics')
-    return {k:[item for item in stats.get(k,[]) if lo<=lib.utc(item['start'])<hi] for k in lib.IDS}
+    return stats
 
 def _h9_live(rt,lib,end):
     payload={}
@@ -5354,6 +5425,7 @@ class _H9Pilot(_LocalCHLease):
         row=self.row
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
+                    room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None),
                     decision=dict(mode='joint',owner='v9',v10_authorizes_down=True,last=self.decision),
                     merged_archive=self.archive,merged_imported=self.imported,
                     merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
@@ -5393,6 +5465,7 @@ class _H9Pilot(_LocalCHLease):
                 lib=_h9_library(self.rt.g['config']['HOMEASSISTANT']['insidesensor'])
                 end=lib.utc(epoch)
                 self.fit_state='loading'
+                self.fit_detail=None
                 if weights is None or end-lib.utc(weights['trained_through'])>=6*lib.HOUR:
                     self.fit_state='refitting'
                     history=_h9_history(self.rt,lib,end)
@@ -5456,6 +5529,7 @@ class _H9Pilot(_LocalCHLease):
                 if not imported or isinstance(exc,OSError) or type(exc).__module__=='sqlite3':
                     self.archive='error_'+type(exc).__name__
                 self.fit_state='unavailable_'+type(exc).__name__
+                self.fit_detail=next((k for k in ('Brak średniej','Granice liczników','Cofnięcie licznika','Bilans netto','Niespójność danych','Niepełny zakres','Luka lub duplikat','incomplete_live_statistics','short_history','Błędny bilans','Prognoza poza zakresem') if str(exc).startswith(k)),type(exc).__name__)
                 time.sleep(300)
 
     def base_ok(self,base,wall):
@@ -5491,6 +5565,33 @@ class _H9Pilot(_LocalCHLease):
         sign,self.decision=_h9_v10_decision(getattr(self.rt,'_h10_snapshot',{}),f,sign,wall,cycle_origin)
         return sign,('candidate' if sign else self.decision['status'])
 
+    def room_input(self,wall):
+        r=self.rt
+        row=r.g.get('_temp_primary',{}).get('intemp',{})
+        stamp=row.get('ts')
+        room=r.fresh_room_sensor('intemp',wall)
+        indoor=getattr(r,'_indoor_event',None)
+        limit=1800 if self.row['done'] else 3600
+        source='fresh'
+        if row.get('src')=='ha' and indoor is not None:
+            # HA event sensors only transmit state changes. A recent successful
+            # poll validates the held state, never its original report time.
+            try:
+                if (indoor.valid(row,wall,r.g['_hpi_ha_temp_max_age'](),observation=True)
+                        and r.raw('intemp_status')=='ok'
+                        and abs(float(row['value'])-float(r.raw('intemp')))<=0.11):
+                    room=float(row['value'])
+                    limit=indoor.STATE_HOLD
+                    source='ha_held' if wall-stamp>r.g['_hpi_ha_temp_max_age']() else 'ha_reported'
+                else:
+                    room=None
+            except (ValueError,TypeError,KeyError,AttributeError):
+                room=None
+        if (not _ac03_num(room) or not 15<=room<=26 or not _ac03_num(stamp)
+                or not 0<=wall-stamp<=limit):
+            return None,'missing',stamp
+        return room,source,stamp
+
     def guard(self,s,base,room,wall,now):
         r=self.rt
         if (r.control!='auto' or r.fault is not None or r.resume_requested or r.resume_error
@@ -5498,9 +5599,8 @@ class _H9Pilot(_LocalCHLease):
             return 'owner_or_operation'
         if not self.base_ok(base,wall) or not _LocalCHMinus.heater_off(self) or not _LocalCHMinus.airwell_clear(self,now):
             return 'base_heater_airwell'
-        stamp=r.g.get('_temp_primary',{}).get('intemp',{}).get('ts')
-        if (room is None or not 15<=room<=26 or not _ac03_num(stamp)
-                or not 0<=wall-stamp<=(1800 if self.row['done'] else 3600)):
+        checked,_,_=self.room_input(wall)
+        if room is None or checked!=room:
             return 'room_missing'
         if not 15<=min(s.hz,s.requested_hz) or max(s.hz,s.requested_hz)>45 or abs(s.hz-s.requested_hz)>3:
             return 'cycle_or_frequency'
@@ -5570,7 +5670,8 @@ class _H9Pilot(_LocalCHLease):
             else:
                 self.back('telemetry_or_priority',wall)
             return
-        room=self.rt.fresh_room_sensor('intemp',wall)
+        room,source,stamp_room=self.room_input(wall)
+        self.room_snapshot=dict(value=room,source=source,report_age_s=round(wall-stamp_room) if _ac03_num(stamp_room) else None)
         if self.row['done']:
             if self.disabled or self.blocked:
                 self.reason='locked'
@@ -5612,7 +5713,7 @@ class _H9Pilot(_LocalCHLease):
                 raise ValueError('journal')
             s2,b2,_=self.safe_sample(time.monotonic())
             wall2=time.time()
-            room2=self.rt.fresh_room_sensor('intemp',wall2)
+            room2=self.room_input(wall2)[0]
             if (b2!=base or s2.target!=base or room2!=room or self.guard(s2,b2,room2,wall2,time.monotonic())
                     or self.choose(s2,b2,room2,wall2)[0]!=sign or time.monotonic()-now>2):
                 self.close('preflight_changed',wall2,room2)
