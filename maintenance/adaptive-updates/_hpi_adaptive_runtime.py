@@ -4895,9 +4895,46 @@ def _h9_library(room_id):
             raise ValueError('Luka lub duplikat '+name)
         return v[0]
 
+    def loss_ticks(fine, hourly):
+        """Remove only a closed one-tick excursion on an otherwise flat hour."""
+        key=SENSORS['loss']
+        step=HOUR/12
+        source=fine.get(key,[])
+        tab={}
+        for rec in source:
+            t=utc(rec['start'])
+            if t in tab:
+                raise ValueError('Duplicate loss sample')
+            tab[t]=rec
+        fixed={}
+        eps=1e-9
+        for row in hourly:
+            t=utc(row['start'])
+            if abs(row['loss'])>eps:continue
+            part=[tab.get(t+j*step) for j in range(-1,12)]
+            if not all(r and num(r.get('state')) and num(r.get('change')) for r in part):continue
+            changes=[r['change'] for r in part[1:] if abs(r['change'])>eps]
+            if len(changes)!=2 or abs(changes[0]-.0001)>eps or abs(changes[1]+.0001)>eps:continue
+            if any(abs(b['state']-a['state']-b['change'])>eps for a,b in zip(part,part[1:])):continue
+            level=part[0]['state']
+            if abs(part[-1]['state']-level)>eps:continue
+            if abs(row['loss_boundary']-level)>eps:continue
+            for r in part[1:]:
+                fixed[utc(r['start'])]=dict(r,state=level,change=0.)
+            row['loss_tick_removed']=True
+        return dict(fine,**{key:[fixed.get(utc(r['start']),r) for r in source]}) if fixed else fine
+
     def parse(payload,t):
         hourly=table_of(payload['hour']);fine=table_of(payload['5minute'])
         rows=from_recorder(hourly,t)
+        loss_key=SENSORS['loss']
+        levels={utc(r['start']):r['state'] for r in hourly[loss_key] if 'state' in r}
+        for row in rows:
+            start=utc(row['start'])
+            row['loss_boundary']=levels[start] if abs(levels[start]-levels[start-HOUR])<=1e-9 else math.inf
+        fine=loss_ticks(fine,rows)
+        for row in rows:
+            del row['loss_boundary']
         five=from_recorder(fine,t,5)
         verify_recent(rows,five)
         for i,row in enumerate(rows):
@@ -5544,6 +5581,8 @@ class _H9Pilot(_LocalCHLease):
                 f=dict(start=epoch,issued=time.time(),q=pred['heat_kwh'],final=pred['room_final_hour_C'],
                        n=weights['samples'],mean_out=pred['outdoor_forecast_C'],table=list(table),
                        room=rows[-1]['room'],status=pred['status'],prev_heat=sum(z['heat'] for z in rows))
+                ticks=[z['start'] for z in rows if z.get('loss_tick_removed')]
+                if ticks:f['loss_tick_hours']=ticks
                 previous_rows=[r for r in audit if r['start']==epoch-21600]
                 for r in previous_rows:
                     r.update(actual_kwh=sum(z['heat'] for z in rows),actual_room=rows[-1]['room'],
