@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 RC6 anchor missing HA forecast origin from completed hour and validate causal heat references separately",
-  "main_sha256": "e2b5f8766c91b6c4cf652d8fb1d66b401877a3892e2f3debe6d7786b6c61d495",
+  "description": "RC6 diagnostic Native Frame Watch lifecycle: safe bounded UUID sessions and accurate terminal/claim state",
+  "main_sha256": "da6c82b8055317fc26496dd9d0ba58ce9e3fc486f0aef287f8dc91fd2b2f9e2a",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "4e20dbf0056e6306845e91c8c3c8f43a99de176f71e11eed2b1613969f6a23b3",
-      "new_sha256": "99068bebf1911a60e9176330b8c8777e9c73aabcd9dd3adb3a29f271b6455112"
+      "old_sha256": "99068bebf1911a60e9176330b8c8777e9c73aabcd9dd3adb3a29f271b6455112",
+      "new_sha256": "f2cc4060a087ca7ff0e4b2f9bd5b1b5bc514f3911584a946167c632c07c56e7d"
     }
   ]
 }
