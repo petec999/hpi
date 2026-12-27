@@ -3213,6 +3213,65 @@ def _nfw_build():
                 self.persisted_recent.intersection_update(x["seq"] for x in self.ring)
 
 
+        class CaptureUnavailable(Exception):
+            """Expected observer-only lifecycle stop, not an I/O failure."""
+            def __init__(self,reason,prior=None,complete=False):
+                super().__init__(reason)
+                self.reason=reason
+                self.prior=prior
+                self.complete=complete
+
+        def claimed_session(directory, claim):
+            """Inspect a previous explicit trial under the existing exclusive lock.
+            Never modify its marker or capture; a missing terminal is not completion.
+            """
+            def checked_fd(path, limit):
+                fd=os.open(path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    st=os.fstat(fd)
+                    if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
+                        or st.st_nlink!=1 or st.st_mode & 0o077 or st.st_size>limit):
+                        raise OSError("unsafe previous research file")
+                    return fd,st.st_size
+                except BaseException:
+                    os.close(fd)
+                    raise
+            fd,size=checked_fd(claim,64)
+            try:
+                raw=os.pread(fd,size,0)
+            finally:
+                os.close(fd)
+            if (len(raw)!=33 or raw[-1:]!=b"\n"
+                or any(c not in b"0123456789abcdef" for c in raw[:-1])):
+                raise OSError("invalid previous research claim")
+            session=raw[:-1].decode("ascii")
+            prior={"session":session,"state":"incomplete"}
+            try:
+                fd,size=checked_fd(directory/("capture-"+session+".jsonl"),SESSION_BYTES)
+            except FileNotFoundError:
+                return prior
+            try:
+                lead=os.pread(fd,min(size,8192),0)
+                tail=os.pread(fd,min(size,8192),max(0,size-8192))
+            finally:
+                os.close(fd)
+            # Header and terminal must both be intact, and belong to this session.
+            try:
+                header=json.loads(lead.split(b"\n",1)[0])
+                end=json.loads(tail.rstrip(b"\n").rsplit(b"\n",1)[-1]) if tail.endswith(b"\n") else None
+                if (isinstance(header,dict) and header.get("kind")=="header"
+                    and header.get("session")==session and isinstance(end,dict)
+                    and end.get("kind")=="end"
+                    and ((header.get("schema")==3 and end.get("state") in ("complete","quota_complete"))
+                         or (header.get("schema")==1 and "stats" in end))):
+                    prior["state"]="complete"
+                    reason=end.get("reason",end.get("stop_reason"))
+                    if isinstance(reason,str) and len(reason)<=80:
+                        prior["stop_reason"]=reason
+            except (ValueError,TypeError):
+                pass
+            return prior
+
         class Journal:
             """Append-only session, hard quotas, no deletion of previous captures."""
             def __init__(self, directory, session, trial_id=None):
@@ -3231,7 +3290,10 @@ def _nfw_build():
                     st = os.fstat(self.lock)
                     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
                         raise OSError("unsafe research lock")
-                    fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise CaptureUnavailable("capture_busy") from exc
                     files = list(self.path.glob("capture-*.jsonl"))
                     sizes = []
                     for p in files:
@@ -3239,14 +3301,20 @@ def _nfw_build():
                         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
                             raise OSError("unsafe existing capture")
                         sizes.append(st.st_size)
-                    if len(files) >= MAX_FILES or sum(sizes) >= TOTAL_BYTES:
-                        raise OSError("research retention quota reached")
+                    if len(files) >= MAX_FILES or TOTAL_BYTES-sum(sizes)<4096:
+                        raise CaptureUnavailable("capture_quota")
                     self.budget = min(SESSION_BYTES, TOTAL_BYTES-sum(sizes))
                     if trial_id is not None:
                         if not isinstance(trial_id, str) or not 1 <= len(trial_id) <= 64 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in trial_id):
                             raise OSError("invalid trial id")
-                        claim = os.open(self.path/("trial-"+trial_id+".used"),
-                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                        claim_path=self.path/("trial-"+trial_id+".used")
+                        try:
+                            claim = os.open(claim_path,
+                                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                        except FileExistsError as exc:
+                            prior=claimed_session(self.path,claim_path)
+                            raise CaptureUnavailable("trial_already_claimed_or_file_exists",
+                                prior,prior["state"]=="complete") from exc
                         try:
                             os.write(claim, (session+"\n").encode("ascii"))
                             os.fsync(claim)
@@ -3434,10 +3502,12 @@ def _nfw_build():
                     j.close()
                     j = None
                     self.state = "complete"
-                except FileExistsError as exc:
-                    self.error = type(exc).__name__
-                    self.stop_reason = "trial_already_claimed_or_file_exists"
-                    self.state = "not_started"
+                except CaptureUnavailable as exc:
+                    self.error = None
+                    self.stop_reason = exc.reason
+                    self.state = "complete" if exc.complete else "not_started"
+                    if exc.prior is not None:
+                        self.stats["previous_session"] = exc.prior
                 except Exception as exc:
                     self.error = type(exc).__name__ + ": " + str(exc)[:160]
                     self.state = "failed"
@@ -3468,9 +3538,9 @@ def _nfw_build():
                 if self.thread is not None:
                     self.thread.join(timeout)
                 return self.state
-        return FrameWatch, Journal, MAX_AGE_S
+        return FrameWatch, Journal, MAX_AGE_S, CaptureUnavailable
 
-    FrameWatch, Journal, MAX_AGE_S = _legacy()
+    FrameWatch, Journal, MAX_AGE_S, CaptureUnavailable = _legacy()
     """Lossless compact native words and timestamps; optional cached context."""
     BANKS = {"R101":6,"R141":16,"R201":1,"R241":22}
     def flatten(banks):
@@ -3811,10 +3881,13 @@ def _nfw_build():
                 store.close(self.stop_reason)
                 publish()
                 self.state="complete"
-            except FileExistsError as exc:
-                self.error=type(exc).__name__
-                self.stop_reason="trial_already_claimed_or_file_exists"
-                self.state="not_started"
+            except CaptureUnavailable as exc:
+                self.error=None
+                self.stop_reason=exc.reason
+                self.state="complete" if exc.complete else "not_started"
+                self.stats.update(schema=3,completed=0,session_recorded=False)
+                if exc.prior is not None:
+                    self.stats["previous_session"]=exc.prior
             except Exception as exc:
                 self.error=type(exc).__name__+": "+str(exc)[:160]
                 self.state="failed"
@@ -3831,9 +3904,11 @@ def _nfw_build():
 
 _NFW_FrameWatch = _nfw_build()
 
-# Appended to the pinned runtime by build_native_frame_trial.py.
 # No controller or GPIO writes. All new activity is confined to the observer.
-_NFW_TRIAL_ID = "v03-d4f69aa7-research-20261215"
+# The historical explicit v03 trial marker is preserved. New captures use an
+# exclusive UUID journal per process start, bounded by the existing disk and
+# runtime quotas. No automatic rearm when a session completes in this process.
+_NFW_TRIAL_ID = None
 _NFW_DIR = "/var/lib/haierpi-native-research"
 
 
