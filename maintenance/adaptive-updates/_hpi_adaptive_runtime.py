@@ -6029,6 +6029,63 @@ def _h10_lib():
         copy.six(t)
         return copy,log
 
+    def training_copy(tr,lo,hi,output=False):
+        """Isolated six-hour slice. Never look beyond the slice or bridge a missing block."""
+        if hi-lo!=6*H:raise ValueError('duration')
+        series=[]
+        repairs=[]
+        for i,s in enumerate(tr.s):
+            if i in (7,8) or (output and i in (1,2,3,4)):
+                series.append(s.cut(lo,hi) if not output else [])
+                continue
+            seq=s.cut(lo,hi)
+            fixed=[]
+            j=0
+            total=0
+            while j<len(seq):
+                a,b,v=seq[j]
+                if v not in (None,'unknown','unavailable'):
+                    fixed.append((a,b,v))
+                    j+=1
+                    continue
+                while j<len(seq) and seq[j][2] in (None,'unknown','unavailable'):
+                    b=seq[j][1]
+                    j+=1
+                total+=b-a
+                if not fixed or j==len(seq) or b-a>120000 or total>216000:
+                    raise ValueError('unbounded or excessive gap')
+                l,r=fixed[-1][2],seq[j][2]
+                if i<5:
+                    if not num(l) or not num(r):raise ValueError('non numeric')
+                    if i==0 and (min(l,r)<0 or (l==0)!=(r==0) or
+                                 (l>0 and (b-a>5000 or abs(l-r)>5))):
+                        raise ValueError('uncertain compressor phase')
+                    if i and abs(l-r)>{1:.5,2:.5,3:0,4:.5}[i]:raise ValueError('jump')
+                    val=(l+r)/2
+                else:
+                    if l!=r or l!={5:'off',6:'off',9:'0'}[i]:raise ValueError('mode')
+                    val=l
+                fixed.append((a,b,val))
+                repairs.append((i,a,b,val))
+            if i==0 and num(s.at(lo-1)):fixed.insert(0,(lo-1,lo,s.at(lo-1)))
+            series.append(fixed)
+        for i,a,b,v in repairs:
+            if i>=5 and not any(k==0 and u-2000<=a and b<=z+2000 for k,u,z,_ in repairs):
+                raise ValueError('isolated missing flag')
+        derived=Trace(series)
+        if not all(derived.flags[i].const(lo,hi,v) for i,v in [(0,'off'),(1,'off'),(4,'0')]):
+            raise ValueError('mode')
+        return derived,repairs
+
+    def learned_preview(base,tr,w,prev):
+        t=ms(base['start'])
+        copy,gaps=training_copy(tr,t-6*H,t)
+        out=enrich(base,copy,w)
+        if out['pulse_status']!='shadow':raise ValueError('excluded')
+        return dict(start=base['start'],quality='estimated_history' if gaps else 'observed_inputs',
+                    write_authorized=False,training_allowed=False,repairs=len(gaps),
+                    missing_fact_s=sum(b-a for i,a,b,v in gaps if i==0)/1000,
+                    **cycle_estimate(copy,t,out,prev))
     def cycle_estimate(tr,t,out,prev):
         # Exclude left/right censored segments from duration estimates.
         runs=[]
@@ -6249,50 +6306,66 @@ def _h10_rhythm(p,tr,t,up):
     return dict(at=t/1000,previous_at=prev/1000,interval_min=round((t-prev)/p.M,3),
                 next_if_continuing=(t+t-prev)/1000,conditional=True)
 
-def _h10_train(lib,p,history,tr,cut):
+def _h10_train(lib,p,history,tr,cut,augmented=False):
     """Replay only settled labels. Use an extra two-hour washout after excluded hours."""
     H=p.H
     clean={round(t.timestamp()*1000):r for t,r in history.items()
            if r['electric']>0 and 0<=r['airwell']<.04 and round(t.timestamp()*1000)+H<=cut}
     def covered(a,b):
         return all(t in clean for t in range(a//H*H-2*H,b,H))
-    rows=[]
-    for t,up in tr.boosts(cut-9*24*H,cut):
-        if t+5*p.M>cut or not covered(t-3*p.M,t+5*p.M):continue
-        try:rows.append(dict(stop=tr.label(t),**tr.pulse(t,up)))
-        except ValueError:continue
-    if len(rows)<40 or len({r['stop'] for r in rows})<2:raise ValueError('few_pulses')
-    weights=dict(cutoff=cut,stop=_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.),
-                 early=_h10_early_train(p,tr,cut,covered))
+    if augmented:
+        weights=dict(cutoff=cut,repairs={},origins=[],partial=0)
+    else:
+        rows=[]
+        for t,up in tr.boosts(cut-9*24*H,cut):
+            if t+5*p.M>cut or not covered(t-3*p.M,t+5*p.M):continue
+            try:rows.append(dict(stop=tr.label(t),**tr.pulse(t,up)))
+            except ValueError:continue
+        if len(rows)<40 or len({r['stop'] for r in rows})<2:raise ValueError('few_pulses')
+        weights=dict(cutoff=cut,stop=_h10_fit(rows,'two_gap twi_gap return_rise supply_rise'.split(),'stop',4.),
+                     early=_h10_early_train(p,tr,cut,covered))
     samples=[]
     baseline=None
     for t in range(cut-9*24*H+6*H,cut-5*H,H):
         if not covered(t-6*H,t+6*H):continue
         try:
-            x=tr.six(t)
-            off,count=tr.duty(t,t+6*H)
-            if not all(tr.flags[i].const(t,t+6*H,s) for i,s in [(0,'off'),(1,'off'),(4,'0')]):continue
+            inp=target=tr
+            if augmented:
+                inp,gi=p.training_copy(tr,t-6*H,t)
+                target,go=p.training_copy(tr,t,t+6*H,True)
+            x=inp.six(t)
+            off,count=target.duty(t,t+6*H)
+            if not all(target.flags[i].const(t,t+6*H,s) for i,s in [(0,'off'),(1,'off'),(4,'0')]):continue
             when=lib.utc(t/1000)
             if baseline is None or t-refit>=24*H:
                 baseline=_h9_train(lib,history,when)
                 refit=t
             last=[sum((b-a)*v for a,b,v in s.numeric(t-5*p.M,t))/(5*p.M)
-                  for s in (tr.wi,tr.curve,tr.hz)]
+                  for s in (inp.wi,inp.curve,inp.hz)]
             # Historical table versions in this campaign. Skip transition hour.
             if lib.utc('2026-12-25T15:00:00Z')<=when<lib.utc('2026-12-25T17:00:00Z'):continue
             table=lib.OLD if when<lib.utc('2026-12-25T15:00:00Z') else lib.CURRENT
             pred=lib.predict(when,[clean[u] for u in range(t-6*H,t,H)],last,baseline,table=table)
             if pred['status']!='shadow':continue
             q=pred['heat_kwh']
+            if augmented:
+                for i,a,b,v in gi+go:weights['repairs'][str(i)+':'+str(a)]=[b,v]
+                missing=sum(b-a for i,a,b,v in go if i==0)/p.M
+                if gi or go:weights['partial']+=1
+                lower=off-sum(b-a for i,a,b,v in go if i==0 and v==0)/p.M
+                off=lower+missing/2
+                if missing:count=None
+                weights['origins'].append([t,len(gi),len(go),lower,lower+missing])
             samples.append(dict(x,weather=pred['outdoor_forecast_C'],v9=q,
                 residual=sum(clean[u]['heat'] for u in range(t,t+6*H,H))-q,
                 actual_off=off,actual_count=count))
         except (ValueError,KeyError,ArithmeticError):continue
     keys='off stops recent_off boosts loaded water_gap flow_gap return_trend running recent_load weather v9'.split()
-    if len(samples)>=12:
+    counts=[r for r in samples if r['actual_count'] is not None]
+    if len(samples)>=12 and len(counts)>=12:
         weights.update(residual=_h10_fit(samples,keys[:-1],'residual',100.),
                        off=_h10_fit(samples,keys,'actual_off',25.),
-                       count=_h10_fit(samples,keys,'actual_count',25.))
+                       count=_h10_fit(counts,keys,'actual_count',25.))
     weights['windows']=len(samples)
     return weights
 
@@ -6396,6 +6469,15 @@ class _H10Shadow:
                 cut=epoch*1000
                 trace,missing=_h10_trace(rt,lib,p,cut-9*24*p.H,cut,True)
                 w=_h10_train(lib,p,history,trace,cut)
+                try:
+                    aug=_h10_train(lib,p,history,trace,cut,augmented=True)
+                    if 'off' not in aug:raise ValueError('short training history')
+                    self.record([('v10_gap_weights',epoch,aug)])
+                    w['augmented']={k:aug[k] for k in ('cutoff','off','count','residual','windows')}
+                    self.publish(gap_fit='ready',gap_windows=aug['windows'],gap_partial=aug['partial'],gap_last=aug['origins'][-1][0]//1000,
+                                 gap_counts=aug['count']['n'],gap_repairs=len(aug['repairs']))
+                except Exception as exc:
+                    self.publish(gap_fit='excluded_'+type(exc).__name__)
                 self.record([('v10_weights',epoch,w),
                              ('v10_trace',epoch,dict(ids=p.IDS,series=[s.rows for s in trace.s],skipped=missing))])
                 self.weights=w
@@ -6438,7 +6520,10 @@ class _H10Shadow:
                         self.record([('joined',hour,joined),('v10_features',hour,out['features_v10']),
                                      ('v11_forecast',hour,canonical)])
                 try:
-                    preview=p.preview(base,tr,w,out,f.get('prev_heat'))
+                    if 'augmented' in w:
+                        preview=p.learned_preview(base,tr,w['augmented'],f.get('prev_heat'))
+                    else:
+                        preview=p.preview(base,tr,w,out,f.get('prev_heat'))
                 except Exception as exc:
                     preview=dict(quality='excluded',reason=str(exc)[:100],write_authorized=False)
                 detail=out.get('reason_v10')

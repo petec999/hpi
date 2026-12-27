@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 idle restart preview and cycle estimates, unchanged actuator and strict eligibility",
-  "main_sha256": "15868ab82b384432cf45dd5df79187090e947bd6e86cd092d980eb3ee03abddf",
+  "description": "V11 RC2 bounded historical gap training and preview, strict live guards and original telemetry preserved",
+  "main_sha256": "435813f0c54aa88a4901c870510f3dc4a5470f5ac03cb7215a22d93ca09534e7",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "2e407cefb96ddb3e5325e5616ca9f5c536ad392f2bcf255f5e99c741bbaea686",
-      "new_sha256": "d045372d6c658736fe7838f3265d8f65e0f84fabbe19c306aac82352484f398a"
+      "old_sha256": "d045372d6c658736fe7838f3265d8f65e0f84fabbe19c306aac82352484f398a",
+      "new_sha256": "dd2ff5c202f8bdf2c07e0eb0fcf09c2ab0fb29c449f9c8805bec7f8a6c961ee9"
     }
   ]
 }
