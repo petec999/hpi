@@ -5401,6 +5401,28 @@ def _h11_forecast(base,extra):
                   components=dict(thermal_kwh=q,modulation_residual_kwh=delta))
     return result
 
+def _h11_estimated(base,preview):
+    """Display a complete numerical forecast with explicit estimated input quality.
+
+    Never place this result in v10_forecast or the strict v11_forecast ledger.
+    Native V9 remains the independent protection/control authority.
+    """
+    if not isinstance(preview,dict) or not isinstance(base,dict):return None
+    if (preview.get('quality') not in ('estimated_history','estimated_idle')
+            or preview.get('write_authorized') is not False
+            or preview.get('origin')!=base.get('start')
+            or preview.get('base_issued')!=base.get('issued')):
+        return None
+    extra=dict(start=preview['origin'],base_issued=preview['base_issued'],
+               issued=preview.get('issued'),experimental_kwh=preview.get('heat_kwh'),
+               expected_stops=preview.get('expected_stops'),off_minutes=preview.get('off_minutes'),
+               v9_kwh=base.get('q'))
+    result=_h11_forecast(base,extra)
+    if not result or result['status']!='complete':return None
+    result.update(status='estimated_history',quality=preview['quality'],write_authorized=False,
+                  repairs=preview.get('repairs'),missing_fact_s=preview.get('missing_fact_s'))
+    return result
+
 def _h9_outcome(rt,r):
     base={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
     if r['actual_liw']>0:base['cop']=round(r['actual_kwh']/r['actual_liw'],4)
@@ -5414,6 +5436,14 @@ def _h9_outcome(rt,r):
         base['v11_predicted_kwh']=unified['net_kwh']
         base['v11_issued']=unified['issued']
         base['v11_error_kwh']=round(unified['net_kwh']-r['actual_kwh'],5)
+    estimated=_h9_ledger(rt,lookup=('v11_estimated_forecast',r['start']))
+    if (estimated and estimated.get('status')=='estimated_history'
+            and estimated.get('start')==r.get('start')
+            and _ac03_num(estimated.get('net_kwh'))):
+        base['estimated_v11']=dict(predicted_kwh=estimated['net_kwh'],
+             issued=estimated['issued'],modulation_issued=estimated['modulation_issued'],
+             error_kwh=round(estimated['net_kwh']-r['actual_kwh'],5),
+             quality=estimated['quality'],write_authorized=False)
     return base
 
 def _h9_v10_decision(snapshot,f,sign,wall,cycle_origin):
@@ -5530,8 +5560,12 @@ class _H9Pilot(_LocalCHLease):
         snapshot=getattr(self.rt,'_h10_snapshot',{})
         extra=snapshot.get('v10_forecast') if snapshot.get('v10_status')=='shadow' and snapshot.get('v10_fit')=='ready' and snapshot.get('v10_archive')=='ready' else None
         canonical=_h11_forecast(f,extra) if self.fit_state=='shadow' else None
+        authoritative=canonical['net_kwh'] if canonical else None
+        if canonical and canonical['status']=='thermal_only':
+            estimate=_h11_estimated(f,snapshot.get('v10_preview'))
+            if estimate:canonical=estimate
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v11-unified',
-                    unified_forecast=canonical,authoritative_heat_kwh=canonical['net_kwh'] if canonical else None,
+                    unified_forecast=canonical,authoritative_heat_kwh=authoritative,
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),
                     heat_kwh=canonical['net_kwh'] if canonical else None,thermal_heat_kwh=f.get('q'),
                     room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None) or
@@ -6125,7 +6159,9 @@ def _h10_lib():
                     b=seq[j][1]
                     j+=1
                 total+=b-a
-                if not fixed or j==len(seq) or b-a>120000 or total>216000:
+                # Recorder timestamps include transport jitter. Allow 100 ms
+                # at a 120-second boundary; the 216-second budget still holds.
+                if not fixed or j==len(seq) or b-a>120100 or total>216000:
                     raise ValueError('unbounded or excessive gap')
                 l,r=fixed[-1][2],seq[j][2]
                 if i<5:
@@ -6604,8 +6640,17 @@ class _H10Shadow:
                         preview=p.preview(base,tr,w,out,f.get('prev_heat'))
                 except Exception as exc:
                     preview=dict(quality='excluded',reason=str(exc)[:100],write_authorized=False)
+                preview.update(origin=hour,base_issued=f.get('issued'),issued=int(time.time()))
+                estimated=_h11_estimated(f,preview) if forecast is None else None
+                if estimated:
+                    # Immutable first preview outcome is scored separately from
+                    # strict forecasts. Retain each distinct base revision.
+                    previous=self.lookup('v11_estimated_forecast',hour)
+                    if previous is None or previous.get('issued')!=estimated['issued']:
+                        self.record([('v11_estimated_forecast',hour,estimated)])
                 detail=out.get('reason_v10')
-                if preview['quality']=='estimated_idle':
+                if estimated:detail='bounded_gaps_estimated_forecast_no_write'
+                elif preview['quality']=='estimated_idle':
                     detail='short_idle_gaps_estimated_preview_only'
                 self.publish(status=out['pulse_status'],forecast=forecast,detail=detail,preview=preview)
             except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None,preview=None)
