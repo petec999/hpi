@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 RC4 archive and score extrapolations separately, train preview on validated outcomes only",
+  "description": "V11 RC4 retain extrapolations and bounded repaired forecasts with separate outcomes, 100ms timestamp tolerance",
   "main_sha256": "33827ccafde332a776ce8533712fd708d5f67ac39eb6fa18b976b49bf40961c3",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
       "old_sha256": "8dbd2a4e4d05400cee7747f29243d8bb5289f22b9cdb83c9922f58a11b39e2e1",
-      "new_sha256": "cbd521ed341d34af4da17b59569bdfcd5417a098ddac7e0fa4aff3c13435930a"
+      "new_sha256": "ecddae7af7b55939ec4a1dd37d03efbbe6f9b2f0af1db31659fe1a5f65d84e42"
     }
   ]
 }
