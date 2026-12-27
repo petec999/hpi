@@ -4,7 +4,7 @@ _ac03_math=math
 _ac03_bisect=bisect
 p=Path(__file__).with_name('_hpi_adaptive_runtime.py')
 tree=ast.parse(p.read_bytes())
-tree.body=[n for n in tree.body if getattr(n,'name','').startswith(('_h9','_H9','_LocalCH','_ac03_')) or isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='_AC03_BOUNDS']
+tree.body=[n for n in tree.body if getattr(n,'name','').startswith(('_h11','_h9','_H9','_LocalCH','_ac03_')) or isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='_AC03_BOUNDS']
 exec(compile(tree,str(p),'exec'))
 
 import unittest

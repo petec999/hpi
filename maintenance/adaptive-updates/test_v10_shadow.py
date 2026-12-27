@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch,MagicMock
 path=Path(__file__).with_name('_hpi_adaptive_runtime.py')
 tree=ast.parse(path.read_bytes())
-tree.body=[node for node in tree.body if getattr(node,'name','').startswith(('_h10','_H10','_h9_'))]
+tree.body=[node for node in tree.body if getattr(node,'name','').startswith(('_h11','_h10','_H10','_h9_','_ac03_num'))]
 exec(compile(tree,str(path),'exec'))
 
 class Shadow(unittest.TestCase):

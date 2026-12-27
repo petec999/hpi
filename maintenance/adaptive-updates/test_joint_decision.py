@@ -5,7 +5,7 @@ from test_pilot_v9 import Pilot,_h9_v10_decision
 class Joint(unittest.TestCase):
     def setUp(self):
         self.now=2000000000.
-        self.f=dict(start=self.now-360,issued=self.now-1,q=13.)
+        self.f=dict(start=self.now-360,issued=self.now-1,q=13.,status='shadow',final=20.8)
         self.snap=dict(v10_mode='decision_support',v10_fit='ready',v10_archive='ready',
             v10_detector='ready',v10_cutoff=self.now-3600,v10_status='shadow',
             v10_forecast=dict(start=self.f['start'],base_issued=self.f['issued'],

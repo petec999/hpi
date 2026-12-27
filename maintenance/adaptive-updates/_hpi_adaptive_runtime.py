@@ -5308,12 +5308,52 @@ def _h9_join(f,extra):
                       experimental_kwh=extra['experimental_kwh'],observer_issued=extra['issued'])
     return joined
 
+def _h11_forecast(base,extra):
+    """One calibrated thermal + modulation prediction; reject incomplete evidence.
+
+    The modulation residual was trained on V9 errors (not a second independent
+    estimate). Therefore add the full bounded residual once, rather than
+    average the two estimates. Keep a thermal-only forecast for protection.
+    """
+    if not isinstance(base,dict) or base.get('status')!='shadow':
+        return None
+    q=base.get('q')
+    if not all(_ac03_num(base.get(k)) for k in ('q','final','start','issued')) or not 0<q<=36:
+        return None
+    result=dict(model='v11-unified',status='thermal_only',start=base['start'],
+                issued=base['issued'],net_kwh=q,mean_kw=q/6,final_room=base['final'],
+                off_minutes=None,expected_stops=None,
+                components=dict(thermal_kwh=q,modulation_residual_kwh=None))
+    if not isinstance(extra,dict) or extra.get('start')!=base['start'] or extra.get('base_issued')!=base['issued']:
+        return result
+    keys=('experimental_kwh','v9_kwh','issued','off_minutes','expected_stops')
+    if not all(_ac03_num(extra.get(k)) for k in keys):
+        return result
+    fused=extra['experimental_kwh']
+    delta=fused-q
+    if (not 0<fused<=36 or abs(extra['v9_kwh']-q)>.000051 or abs(delta)>1.500051
+            or not base['issued']-1<=extra['issued'] or not 0<=extra['off_minutes']<=360
+            or extra['expected_stops']<0):
+        return result
+    result.update(status='complete',net_kwh=fused,mean_kw=fused/6,
+                  modulation_issued=extra['issued'],off_minutes=extra['off_minutes'],
+                  expected_stops=extra['expected_stops'],
+                  components=dict(thermal_kwh=q,modulation_residual_kwh=delta))
+    return result
+
 def _h9_outcome(rt,r):
     base={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
     if r['actual_liw']>0:base['cop']=round(r['actual_kwh']/r['actual_liw'],4)
     combined=_h9_ledger(rt,lookup=('joined',r['start']))
     if combined and combined['issued']==r.get('issued'):
         base['experimental_error_kwh']=round(combined['experimental_kwh']-r['actual_kwh'],5)
+    # The first complete canonical forecast is immutable, separate from the
+    # historical v9/v10 audit; never revise an old forecast using its outcome.
+    unified=_h9_ledger(rt,lookup=('v11_forecast',r['start']))
+    if unified and unified.get('status')=='complete' and unified.get('start')==r.get('start'):
+        base['v11_predicted_kwh']=unified['net_kwh']
+        base['v11_issued']=unified['issued']
+        base['v11_error_kwh']=round(unified['net_kwh']-r['actual_kwh'],5)
     return base
 
 def _h9_v10_decision(snapshot,f,sign,wall,cycle_origin):
@@ -5367,12 +5407,16 @@ def _h9_v10_decision(snapshot,f,sign,wall,cycle_origin):
             or not 0<q<=36 or not 0<=off<=360 or not 0<=stops
             or abs(v9q-f['q'])>.000051):
         return selected,decision
-    decision.update(v10_kwh=q,off_minutes=off,expected_stops=stops,forecast_at=issued)
-    # The existing V9 maximum demand for a downward trial applies to both
-    # estimators; disagreement is a hold, never an extra or permanent change.
-    if q/6>2.9:
+    if max(q,f['q'])/6>2.9:
         decision['status']='heat_disagreement'
         return selected,decision
+    canonical=_h11_forecast(f,extra)
+    if not canonical or canonical['status']!='complete':
+        return selected,decision
+    decision.update(model='v11-unified',forecast=canonical,v10_kwh=q,off_minutes=off,
+                    expected_stops=stops,forecast_at=issued)
+    # The existing V9 maximum demand for a downward trial applies to both
+    # estimators; disagreement is a hold, never an extra or permanent change.
     decision.update(status='joint_candidate',selected_sign=-1)
     return -1,decision
 
@@ -5423,10 +5467,15 @@ class _H9Pilot(_LocalCHLease):
     def status(self):
         f=self.forecast or {}
         row=self.row
-        return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v9-local',
-                    room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),heat_kwh=f.get('q'),
+        snapshot=getattr(self.rt,'_h10_snapshot',{})
+        extra=snapshot.get('v10_forecast') if snapshot.get('v10_status')=='shadow' and snapshot.get('v10_fit')=='ready' and snapshot.get('v10_archive')=='ready' else None
+        canonical=_h11_forecast(f,extra) if self.fit_state=='shadow' else None
+        return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v11-unified',
+                    unified_forecast=canonical,authoritative_heat_kwh=canonical['net_kwh'] if canonical else None,
+                    room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),
+                    heat_kwh=canonical['net_kwh'] if canonical else None,thermal_heat_kwh=f.get('q'),
                     room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None),
-                    decision=dict(mode='joint',owner='v9',v10_authorizes_down=True,last=self.decision),
+                    decision=dict(mode='joint',algorithm='v11-unified',owner='v9',v10_authorizes_down=True,last=self.decision),
                     merged_archive=self.archive,merged_imported=self.imported,
                     merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
                     final_room=f.get('final'),pairs=self.pairs,trials=len(row['trials']),
@@ -5702,8 +5751,18 @@ class _H9Pilot(_LocalCHLease):
             if now-self.since<180:
                 return
             f=self.forecast
+            # Preserve the protective +1 path; for a downward trial record the
+            # exact canonical estimate that was authorized by the sole owner.
+            q=f['q']
+            if sign<0:
+                canonical=self.decision['forecast']
+                if canonical['issued']!=f['issued'] or canonical['start']!=f['start']:
+                    self.since=None
+                    self.reason='forecast_changed'
+                    return
+                q=canonical['net_kwh']
             self.save(dict(version=1,since=self.row['since'],trials=self.row['trials'],done=False,
-                           start=wall,room=room,base=base,sign=sign,q=f['q'],final=f['final'],
+                           start=wall,room=room,base=base,sign=sign,q=q,final=f['final'],
                            decision=self.decision))
             self.change('return','prepared')
             self.retries=self.next_try=self.sent=0
@@ -6298,7 +6357,10 @@ class _H10Shadow:
                     if hasattr(rt,'resume_path'):
                         joined=_h9_join(f,forecast)
                         if not joined or joined['source']!='v9+v10':raise ValueError('inconsistent forecast')
-                        self.record([('joined',hour,joined),('v10_features',hour,out['features_v10'])])
+                        canonical=_h11_forecast(f,forecast)
+                        if not canonical or canonical['status']!='complete':raise ValueError('invalid unified forecast')
+                        self.record([('joined',hour,joined),('v10_features',hour,out['features_v10']),
+                                     ('v11_forecast',hour,canonical)])
                 self.publish(status=out['pulse_status'],forecast=forecast,detail=out.get('reason_v10'))
             except Exception as exc:self.publish(status='history_'+type(exc).__name__,forecast=None)
         # Allow Recorder to settle. Report issue time so late observations are identifiable.

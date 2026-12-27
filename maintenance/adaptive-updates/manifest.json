@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V9: verified HA held room state and historical room mean recovery, preserve strict energy and comfort guards",
-  "main_sha256": "e1a8d8844a5a2c5ff86bb06952658743844458bb4fd3d61a5f5d329870cc63e5",
+  "description": "V11 unified thermal and modulation forecast, single bounded actuator, legacy archive and guards preserved",
+  "main_sha256": "c95120a1160c45e652ca07c1ea0900783c51f00b0d31925eda86533a462a5551",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "f04f1293ddbcfc4d4dfeccb3c1f2bce92794633cb25a233e0e25fa0b98b77353",
-      "new_sha256": "2f2f33cadbb6f651643484ce05667f871d92a88d3cd67c7029b7c38f52111242"
+      "old_sha256": "2f2f33cadbb6f651643484ce05667f871d92a88d3cd67c7029b7c38f52111242",
+      "new_sha256": "2e407cefb96ddb3e5325e5616ca9f5c536ad392f2bcf255f5e99c741bbaea686"
     }
   ]
 }

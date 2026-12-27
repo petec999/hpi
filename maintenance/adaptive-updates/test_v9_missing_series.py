@@ -6,6 +6,7 @@ class Coverage(unittest.TestCase):
     def setUp(self):
         self.lib=_h9_library('sensor.test_indoor')
         self.lib.IDS=['sensor.a','sensor.b']
+        self.lib.SENSORS['room']='sensor.a'
         self.end=self.lib.utc('2026-01-02T00:00:00Z')
         self.reply=MagicMock()
         self.rt=NS(_indoor_event=NS(_minus_ha_probe=('test',{})),g={'requests':Mock()})
