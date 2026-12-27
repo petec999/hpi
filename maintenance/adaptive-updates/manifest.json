@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Enable v10 decision support in sole v9 controller: joint downward authorization, fresh stop-risk veto, comfort and recovery guards, persistent learned outcomes.",
-  "main_sha256": "c4cdbdcca94e36562e9cf73f5847323b1a003bd05372da0905dcb4d345e51971",
+  "description": "V9: verified HA held room state and historical room mean recovery, preserve strict energy and comfort guards",
+  "main_sha256": "e1a8d8844a5a2c5ff86bb06952658743844458bb4fd3d61a5f5d329870cc63e5",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "081b6498fbac3d7c87fd3dd2a9019be9ffa129925bdd7b270f111eff989a481f",
-      "new_sha256": "f04f1293ddbcfc4d4dfeccb3c1f2bce92794633cb25a233e0e25fa0b98b77353"
+      "old_sha256": "f04f1293ddbcfc4d4dfeccb3c1f2bce92794633cb25a233e0e25fa0b98b77353",
+      "new_sha256": "2f2f33cadbb6f651643484ce05667f871d92a88d3cd67c7029b7c38f52111242"
     }
   ]
 }
