@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "RC6 diagnostic Native Frame Watch lifecycle: safe bounded UUID sessions and accurate terminal/claim state",
+  "description": "Adaptive diagnostic defrost detection and bounded 5s telemetry with RC6 native frame lifecycle fix",
   "main_sha256": "da6c82b8055317fc26496dd9d0ba58ce9e3fc486f0aef287f8dc91fd2b2f9e2a",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
       "old_sha256": "99068bebf1911a60e9176330b8c8777e9c73aabcd9dd3adb3a29f271b6455112",
-      "new_sha256": "f2cc4060a087ca7ff0e4b2f9bd5b1b5bc514f3911584a946167c632c07c56e7d"
+      "new_sha256": "40b0f50945426a5c744ae86dba971266d586a109cb5ea51f4771dd56d5885de9"
     }
   ]
 }
