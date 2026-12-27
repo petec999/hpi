@@ -4834,7 +4834,11 @@ def _h9_library(room_id):
         if snapshot is None:
             return [x['last']+clip(linear(fit,x),-3,3)]*6
         age=t-utc(snapshot['available_by'])
-        if age<0*HOUR or age>6*HOUR or snapshot['unit']!='°C':
+        late_ok=False
+        if snapshot.get('issued_at') is not None:
+            issued=utc(snapshot['issued_at'])
+            late_ok=t<=utc(snapshot['available_by'])<=issued<=t+timedelta(minutes=20)
+        if (age<0*HOUR and not late_ok) or age>6*HOUR or snapshot['unit']!='°C':
             raise ValueError('Niewłaściwa data lub jednostka prognozy')
         d={}
         for v in snapshot['forecast']:
@@ -5186,6 +5190,180 @@ def _h9_train(lib,hours,end):
                 energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
                 room=_h9_fit(examples,lib.ROOM,'change',40,672))
 
+def _h9_regime_features(lib,t,rows,wx,curve):
+    x=lib.inputs(t,rows)
+    def duty(r):
+        if r['high']==0:return 0.
+        if r['low']>0:return 1.
+        return lib.clip(r['compressor']/max(1.,.9*r['high']))
+    def mean(k):return lib.mean(r[k] for r in rows)
+    # Forecast-time weather and planned curve, not actual future sensor values.
+    x.update(wx=lib.mean(wx),wx_delta=lib.mean(wx)-x['last'],wx_trend=wx[-1]-wx[0],
+             curve_delta=lib.mean(curve)-mean('curve'),curve_future=lib.mean(curve),
+             duty6=lib.mean(duty(r) for r in rows),duty3=lib.mean(duty(r) for r in rows[-3:]),
+             hz6=mean('compressor'),hz3=lib.mean(r['compressor'] for r in rows[-3:]),
+             cold_load=x['room_C']-lib.mean(wx),heat3=lib.mean(r['heat'] for r in rows[-3:]))
+    return x
+
+def _h9_regime_curve(lib,wx,table):
+    return [table[max(0,sum(o>=b for b in lib.EDGES)-1)] for o in wx]
+
+def _h9_regime_train(lib,hours,end):
+    features='wx wx_delta wx_trend curve_delta curve_future duty6 duty3 hz6 hz3 cold_load heat3 net6 room_change gap sin cos'.split()
+    samples=[]
+    for t in sorted(hours):
+        if t+6*lib.HOUR>end:break
+        seq=[hours.get(t+j*lib.HOUR) for j in range(-6,6)]
+        if not all(seq):continue
+        try:
+            if any(r['electric']<=0 or not 0<=r['airwell']<.04 for r in seq):continue
+            # Actual weather/past controls are physical training features. In
+            # validation and production future weather/curve are forecasts.
+            fut=seq[6:]
+            x=_h9_regime_features(lib,t,seq[:6],[r['outside'] for r in fut],[r['curve'] for r in fut])
+            d=lib.mean(0. if r['high']==0 else 1. if r['low']>0 else lib.clip(r['compressor']/max(1.,.9*r['high'])) for r in fut)
+            x.update(age=(end-t)/lib.HOUR,net=sum(r['heat'] for r in fut),duty=d,
+                     continuous=sum(r['low']>0 for r in fut)/6.)
+            samples.append(x)
+        except (ValueError,KeyError,TypeError):continue
+    return dict(n=len(samples),energy=_h9_fit(samples,features,'net',70,168),
+                duty=_h9_fit(samples,features,'duty',70,168),
+                continuous=_h9_fit(samples,features,'continuous',70,168))
+
+def _h9_regime_predict(lib,t,rows,wx,table,model):
+    x=_h9_regime_features(lib,t,rows,wx,_h9_regime_curve(lib,wx,table))
+    q=lib.clip(lib.linear(model['energy'],x),0,36)
+    return dict(net_kwh=q,off_proxy_minutes=360*(1-lib.clip(lib.linear(model['duty'],x))),
+                continuous_hour_fraction=lib.clip(lib.linear(model['continuous'],x)),n=model['n'])
+
+
+def _h9_hourly_duty_train(lib,p,history,tr,cut):
+    """Learn true stop duration and count from output trace, with only hourly
+    inputs. A bounded repaired FACT label can train duration but not count.
+    The input minute trace is deliberately not required.
+    """
+    clean={round(t.timestamp()*1000):r for t,r in history.items()
+           if r['electric']>0 and 0<=r['airwell']<.04 and round(t.timestamp()*1000)+p.H<=cut}
+    keys='wx wx_delta curve_delta curve_future duty6 duty3 hz6 hz3 cold_load heat3 gap sin cos'.split()
+    samples=[]
+    for t in range(cut-9*24*p.H+8*p.H,cut-5*p.H,p.H):
+        if not all(u in clean for u in range(t-8*p.H,t+6*p.H,p.H)):continue
+        try:
+            a=[clean[u] for u in range(t-6*p.H,t,p.H)]
+            b=[clean[u] for u in range(t,t+6*p.H,p.H)]
+            target,repairs=p.training_copy(tr,t,t+6*p.H,True)
+            if not all(target.flags[i].const(t,t+6*p.H,k) for i,k in ((0,'off'),(1,'off'),(4,'0'))):continue
+            off,count=target.duty(t,t+6*p.H)
+            missing=sum(v-u for i,u,v,x in repairs if i==0)/p.M
+            off-=sum(v-u for i,u,v,x in repairs if i==0 and x==0)/p.M
+            x=_h9_regime_features(lib,lib.utc(t/1000),a,[r['outside'] for r in b],[r['curve'] for r in b])
+            x.update(age=(cut-t)/p.H,off=off+missing/2,count=None if missing else count)
+            samples.append(x)
+        except (ValueError,KeyError,ArithmeticError):continue
+    counts=[r for r in samples if r['count'] is not None]
+    return dict(cutoff=cut,off=_h9_fit(samples,keys,'off',35,168),
+                count=_h9_fit(counts,keys,'count',35,168),duration_n=len(samples),count_n=len(counts))
+
+def _h9_hourly_duty_predict(lib,end,rows,wx,table,model):
+    if not isinstance(model,dict) or not 0<=end.timestamp()*1000-model['cutoff']<=48*3600000:
+        return None
+    x=_h9_regime_features(lib,end,rows,wx,_h9_regime_curve(lib,wx,table))
+    return dict(off_minutes=lib.clip(lib.linear(model['off'],x),0,360),
+                expected_stops=lib.clip(lib.linear(model['count'],x),0,24),quality='hourly_model',
+                duration_n=model['duration_n'],count_n=model['count_n'],write_authorized=False)
+
+def _h9_weather_snapshot(rt,lib,end):
+    """Read the actual HA hourly forecast. Do not invent a historical issue time."""
+    root,headers=rt._indoor_event._minus_ha_probe
+    req=rt.g['requests']
+    entity='weather.forecast_dom'
+    with req.get(root+'/api/states/'+entity,headers=headers,timeout=(3,8),allow_redirects=False) as res:
+        res.raise_for_status()
+        state=res.json()
+    if state.get('state') in ('unknown','unavailable') or state.get('attributes',{}).get('temperature_unit')!='°C':
+        raise ValueError('weather unavailable or units')
+    with req.post(root+'/api/services/weather/get_forecasts?return_response',headers=headers,
+                  json=dict(entity_id=entity,type='hourly'),timeout=(3,10),allow_redirects=False) as res:
+        res.raise_for_status()
+        raw=res.json()['service_response'][entity]['forecast']
+    now=time.time()
+    needed={end+i*lib.HOUR for i in range(7)}
+    rows=[dict(datetime=lib.utc(z['datetime']).isoformat(),temperature=z['temperature']) for z in raw
+          if lib.utc(z['datetime']) in needed]
+    snap=dict(available_by=lib.utc(now).isoformat(),issued_at=lib.utc(now).isoformat(),
+              forecast=rows,unit='°C',entity=entity)
+    # Reject incomplete and duplicate boundaries, and genuinely late issues.
+    lib.weather(end,{},None,snap)
+    return snap
+
+def _h9_regime_bias(audit,epoch,source):
+    """Only learn from non-overlapping completed, same-source forecasts.
+    Require evidence that a causal correction would have helped before applying.
+    Never change a historical issue or a controller command.
+    """
+    import statistics
+    rows=[]
+    for r in sorted(audit,key=lambda z:z['start']):
+        m=r.get('regime_forecast')
+        if (not m or m.get('weather_source')!=source or r['start']+21600>epoch
+                or not _ac03_num(r.get('actual_kwh')) or not _ac03_num(m.get('uncalibrated_kwh'))):continue
+        if rows and r['start']-rows[-1][0]<21600:continue
+        rows.append((r['start'],r['actual_kwh']-m['uncalibrated_kwh']))
+    errs=[e for _,e in rows[-32:]]
+    def correction(es):return max(-1.5,min(1.5,.5*statistics.median(es[-8:])))
+    errors=[(abs(errs[i]),abs(errs[i]-correction(errs[:i]))) for i in range(8,len(errs))]
+    allowed=len(errors)>=8 and sum(b for a,b in errors)<.9*sum(a for a,b in errors)
+    return dict(samples=len(errs),validation=len(errors),enabled=allowed,
+                proposed_kwh=correction(errs) if errs else 0.,
+                applied_kwh=correction(errs) if allowed else 0.)
+
+def _h9_weather_regime(rt,lib,end,rows,last,weights,table,regime,audit,base):
+    try:
+        snap=_h9_weather_snapshot(rt,lib,end)
+        reason=None
+    except Exception as exc:
+        snap=None
+        reason=type(exc).__name__
+    x=lib.inputs(end,rows)
+    wx=lib.weather(end,x,weights['weather'],snap)
+    try:
+        pred=lib.predict(end,rows,last,weights,table=table,snapshot=snap)
+    except (ValueError,ArithmeticError,KeyError):
+        pred=base;snap=None;reason='weather_model_range'
+        wx=lib.weather(end,x,weights['weather'],None)
+    q=pred['raw_kwh']
+    if not _ac03_num(q) or not 0<q<=36:return None
+    source='ha_hourly' if snap else 'local'
+    bias=_h9_regime_bias(audit,int(end.timestamp()),source)
+    q_cal=max(.01,min(36.,q+bias['applied_kwh']))
+    alt=None
+    if regime is not None:
+        try:alt=_h9_regime_predict(lib,end,rows,wx,table,regime)
+        except (ValueError,KeyError,ArithmeticError):pass
+    try:
+        duty=_h9_hourly_duty_predict(lib,end,rows,wx,table,getattr(rt._h9_pilot,'_hourly_duty_weights',None))
+    except (AttributeError,ValueError,KeyError,ArithmeticError):
+        duty=None
+    return dict(model='v11-weather-hourly',status='hourly_estimate',quality='hourly_validated',
+                start=int(end.timestamp()),issued=time.time(),uncalibrated_kwh=q,net_kwh=q_cal,
+                mean_kw=q_cal/6,final_room=pred['raw_room_C'],weather_source=source,
+                weather_reason=reason,weather_snapshot=snap,outside_hourly=wx,
+                curve_hourly=_h9_regime_curve(lib,wx,table),bias=bias,domain=pred['status'],
+                regime_candidate=alt,duty_model=duty,off_minutes=duty['off_minutes'] if duty else None,
+                expected_stops=duty['expected_stops'] if duty else None,
+                # The hourly compressor statistics yield a duty proxy, not exact stops.
+                off_proxy_minutes=alt['off_proxy_minutes'] if alt else None,
+                write_authorized=False)
+
+def _h11_hourly(base):
+    """Numeric fallback for missing minute-granularity data, never a write input."""
+    if not isinstance(base,dict):return None
+    f=base.get('regime_forecast')
+    if not isinstance(f,dict) or f.get('start')!=base.get('start') or f.get('write_authorized') is not False:return None
+    if not _ac03_num(f.get('net_kwh')) or not 0<f['net_kwh']<=36:return None
+    return dict(f,components=dict(thermal_kwh=base.get('q'),weather_kwh=f['uncalibrated_kwh'],
+                                  calibration_kwh=f['bias']['applied_kwh']))
+
 def _h9_room_history_fill(lib, rows, lo, hi, period, spans):
     """Fill absent room means only from complete, known historical HA states.
     No extrapolation across unknown/unavailable or missing intervals.
@@ -5423,6 +5601,14 @@ def _h11_estimated(base,preview):
                   repairs=preview.get('repairs'),missing_fact_s=preview.get('missing_fact_s'))
     return result
 
+def _h9_hourly_outcome(r):
+    hourly=r.get('regime_forecast')
+    if not hourly or not all(_ac03_num(x) for x in (hourly.get('net_kwh'),r.get('actual_kwh'),r.get('actual_liw'))) or r['actual_liw']<=0:
+        return None
+    return dict(start=r['start'],predicted_kwh=hourly['net_kwh'],actual_kwh=r['actual_kwh'],
+         error_kwh=round(hourly['net_kwh']-r['actual_kwh'],5),issued=hourly['issued'],
+         weather_source=hourly['weather_source'],quality='hourly_validated',write_authorized=False)
+
 def _h9_outcome(rt,r):
     base={k:r[k] for k in ('start','actual_kwh','actual_room','actual_liw','error_kwh')}
     if r['actual_liw']>0:base['cop']=round(r['actual_kwh']/r['actual_liw'],4)
@@ -5444,6 +5630,8 @@ def _h9_outcome(rt,r):
              issued=estimated['issued'],modulation_issued=estimated['modulation_issued'],
              error_kwh=round(estimated['net_kwh']-r['actual_kwh'],5),
              quality=estimated['quality'],write_authorized=False)
+    hourly=_h9_hourly_outcome(r)
+    if hourly:base['hourly_weather_outcome']=hourly
     return base
 
 def _h9_v10_decision(snapshot,f,sign,wall,cycle_origin):
@@ -5563,10 +5751,19 @@ class _H9Pilot(_LocalCHLease):
         authoritative=canonical['net_kwh'] if canonical else None
         if canonical and canonical['status']=='thermal_only':
             estimate=_h11_estimated(f,snapshot.get('v10_preview'))
-            if estimate:canonical=estimate
+            hourly=_h11_hourly(f)
+            if hourly and hourly.get('weather_source')=='ha_hourly':
+                canonical=hourly
+                if estimate:canonical=dict(canonical,minute_estimate=estimate)
+            elif estimate:canonical=estimate
+            elif hourly:canonical=hourly
+        elif self.fit_state=='out_of_domain':
+            canonical=_h11_hourly(f)
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v11-unified',
                     unified_forecast=canonical,authoritative_heat_kwh=authoritative,
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),
+                    weather_regime_forecast=f.get('regime_forecast'),
+                    hourly_weather_outcome=getattr(self,'hourly_weather_outcome',None),
                     heat_kwh=canonical['net_kwh'] if canonical else None,thermal_heat_kwh=f.get('q'),
                     room_input=getattr(self,'room_snapshot',None),fit_detail=getattr(self,'fit_detail',None) or
                         dict(domain_preview=f.get('domain_preview'),domain_outcome=getattr(self,'domain_result',None),
@@ -5583,6 +5780,7 @@ class _H9Pilot(_LocalCHLease):
     def forecasts(self):
         # Never contend with the serial lock during database queries or learning.
         weights=None
+        regime=None
         previous=None
         audit=[]
         path=self.path.with_name('.adaptive-v9-forecasts-1.json')
@@ -5618,6 +5816,11 @@ class _H9Pilot(_LocalCHLease):
                     _h9_ledger(self.rt,[('v9_weights',epoch,candidate)]+
                         [('hour',int(t.timestamp()),r) for t,r in history.items()])
                     weights=candidate
+                    try:
+                        regime=_h9_regime_train(lib,history,end)
+                        _h9_ledger(self.rt,[('hourly_regime_weights',epoch,regime)])
+                    except (ValueError,KeyError,ArithmeticError):
+                        regime=None
                     self.archive='ready'
                     self._h10_history=(epoch,history)
                     self.pairs=weights['samples']
@@ -5642,6 +5845,11 @@ class _H9Pilot(_LocalCHLease):
                        n=weights['samples'],mean_out=pred['outdoor_forecast_C'],table=list(table),
                        room=rows[-1]['room'],status=pred['status'],prev_heat=sum(z['heat'] for z in rows))
                 preview=_h9_domain(pred,epoch,f['issued'])
+                hourly=_h9_weather_regime(self.rt,lib,end,rows,last,weights,table[-6:],regime,audit,pred)
+                if hourly:
+                    f['regime_forecast']=hourly
+                # Old issue time stays the control baseline provenance. New issue
+                # retains its own actual weather retrieval and computation time.
                 if preview:f['domain_preview']=preview
                 ticks=[z['start'] for z in rows if z.get('loss_tick_removed')]
                 if ticks:f['loss_tick_hours']=ticks
@@ -5655,7 +5863,12 @@ class _H9Pilot(_LocalCHLease):
                 # Retain revisions, including an earlier issue for the same hour.
                 items=[('v9',z['start'],z) for z in previous_rows]+[('v9',epoch,f)]
                 if preview:items.append(('domain_preview',epoch,preview))
+                if hourly:items.append(('hourly_weather_forecast',epoch,hourly))
                 for r in previous_rows:
+                    hourly_score=_h9_hourly_outcome(r)
+                    if hourly_score:
+                        items.append(('hourly_weather_outcome',r['start'],hourly_score))
+                        self.hourly_weather_outcome=hourly_score
                     score=_h9_score_domain(r)
                     if score:
                         items.append(('domain_outcome',r['start'],score))
@@ -6582,6 +6795,14 @@ class _H10Shadow:
             try:
                 cut=epoch*1000
                 trace,missing=_h10_trace(rt,lib,p,cut-9*24*p.H,cut,True)
+                try:
+                    hourly_duty=_h9_hourly_duty_train(lib,p,history,trace,cut)
+                    self.record([('hourly_duty_weights',epoch,hourly_duty)])
+                    pilot._hourly_duty_weights=hourly_duty
+                    self.publish(hourly_duty_fit='ready',hourly_duty_duration_n=hourly_duty['duration_n'],
+                                 hourly_duty_count_n=hourly_duty['count_n'])
+                except (ValueError,KeyError,ArithmeticError):
+                    self.publish(hourly_duty_fit='insufficient')
                 w=_h10_train(lib,p,history,trace,cut)
                 try:
                     aug=_h10_train(lib,p,history,trace,cut,augmented=True)
@@ -6649,6 +6870,8 @@ class _H10Shadow:
                     if previous is None or previous.get('issued')!=estimated['issued']:
                         self.record([('v11_estimated_forecast',hour,estimated)])
                 detail=out.get('reason_v10')
+                if not forecast and not estimated and _h11_hourly(f):
+                    detail='hourly_forecast_available_minute_detail_incomplete'
                 if estimated:detail='bounded_gaps_estimated_forecast_no_write'
                 elif preview['quality']=='estimated_idle':
                     detail='short_idle_gaps_estimated_preview_only'
