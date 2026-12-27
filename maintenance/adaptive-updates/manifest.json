@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 RC3 verify and normalize closed 0.1 Wh loss ticks on a flat hour only",
-  "main_sha256": "27f29c43d471593de6d1e1978a37de4b68af4894e920a26c86e90abc0f624ec0",
+  "description": "V11 RC4 archive and score extrapolations separately, train preview on validated outcomes only",
+  "main_sha256": "33827ccafde332a776ce8533712fd708d5f67ac39eb6fa18b976b49bf40961c3",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "dd2ff5c202f8bdf2c07e0eb0fcf09c2ab0fb29c449f9c8805bec7f8a6c961ee9",
-      "new_sha256": "8dbd2a4e4d05400cee7747f29243d8bb5289f22b9cdb83c9922f58a11b39e2e1"
+      "old_sha256": "8dbd2a4e4d05400cee7747f29243d8bb5289f22b9cdb83c9922f58a11b39e2e1",
+      "new_sha256": "cbd521ed341d34af4da17b59569bdfcd5417a098ddac7e0fa4aff3c13435930a"
     }
   ]
 }
