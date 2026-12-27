@@ -1410,7 +1410,9 @@ class Runtime:
             data["thresholds"]=self.thresholds.summary()
             data["register_watch"]=self.register_watch.summary(time.monotonic())
             data["defrost_trace"]=self.defrost_trace.summary()
-            data["defrost_trace"]["native_frame_watch"]=_nfw_summary(self)
+            watch=_nfw_summary(self)
+            watch["defrost_research"]=getattr(getattr(self,"_defrost_research",None),"view",None)
+            data["defrost_trace"]["native_frame_watch"]=watch
             data["heater_counter"]=self.heater_view()
             data["capacity_responses"]=[]
             for event in data["events"]:
@@ -2052,6 +2054,10 @@ class Runtime:
             _h10_start(self)
             try:
                 _nfw_start(self)
+            except Exception:
+                pass
+            try:
+                _defrost_start(self)
             except Exception:
                 pass
             _ac03_observe(self,now)
@@ -3910,6 +3916,141 @@ _NFW_FrameWatch = _nfw_build()
 # runtime quotas. No automatic rearm when a session completes in this process.
 _NFW_TRIAL_ID = None
 _NFW_DIR = "/var/lib/haierpi-native-research"
+
+
+
+# Passive defrost research. Never connected to the regulator's decision inputs.
+class _DefrostResearch:
+    def __init__(self, path):
+        self.path = path
+        self.last = self.candidate = self.pending = self.exit = None
+        self.counts = dict(alerts=0, matched=0, missed=0, false=0, censored=0, starts=0)
+        self.view = dict(state="waiting")
+        self.saved = self.rows = 0
+        self.error = self.event = None
+
+    @staticmethod
+    def sample(rt, now):
+        with rt.frames_lock:
+            f = rt.frames.copy()
+        ages = {k:round(now-f[k][0], 3) for k in ("R101","R141","R241")}
+        if min(ages.values()) < 0 or max(ages.values()) > 6:
+            raise ValueError("stale")
+        a,h,o = (f[k][1] for k in ("R101","R141","R241"))
+        p = rt.g["PyHaier"]
+        request,actual = p.GetCompInfo(list(o))[:2]
+        twi,two = p.GetTwiTwo(list(h))[:2]
+        def temp(x):
+            return (x-4096 if x & 2048 else x)/10
+        sat = None
+        for key in ("tsatpsact","satpsact","satps","tsat_ps_act"):
+            try:
+                value = float(rt.raw(key))
+                if math.isfinite(value) and -80 <= value <= 100:
+                    sat = value
+                    break
+            except (TypeError, ValueError):
+                continue
+        defrost = bool(h[0]&0x2000)
+        heat = (a[0]&7)==5 and str(p.Get3way(list(h))).upper()=="CH" and str(
+            rt.raw("ch_heating")).lower() in ("on","true","1") and not (h[0]&255)
+        return dict(fact=rt.number(actual), fset=rt.number(request), heat=heat,
+            defrost=defrost, fan=o[3]&255, tao=temp(o[12]&4095),
+            tdef=temp(((o[12]>>12)<<8)|(o[13]>>8)), tsatpsact=sat,
+            twi=rt.number(twi), two=rt.number(two), ps_raw=o[8]&255,
+            ages=ages, frame=f["R241"][0])
+
+    def step(self,t,r,wall):
+        old = self.last
+        if not r or not old or not 0 < t-old[0] <= 4:
+            if self.pending is not None:
+                self.counts["censored"] += 1
+            old = self.candidate = self.pending = self.exit = None
+        self.last = (t,r) if r else None
+        if not r:
+            return "gap"
+        if r["defrost"]:
+            if old and not old[1]["defrost"]:
+                self.counts["starts"] += 1
+                lead = None if self.pending is None else round(t-self.pending,2)
+                if lead is not None and lead <= 45:
+                    self.counts["matched"] += 1
+                else:
+                    self.counts["missed"] += 1
+                    if lead is not None:
+                        self.counts["false"] += 1
+                self.event = dict(start=wall,lead_s=lead,prior=old[1])
+            self.pending = self.candidate = self.exit = None
+            return "active"
+        if old and old[1]["defrost"]:
+            self.exit = t
+            self.event = dict(self.event or {},end=wall,final=old[1])
+        if self.exit is not None and t-self.exit < 90:
+            return "recovery"
+        if self.pending is not None:
+            if t-self.pending <= 45 and r["heat"] and r["fact"]>0:
+                return "pending"
+            self.counts["false"] += 1
+            self.pending = self.candidate = None
+        if not r["heat"] or r["fact"] != 30:
+            self.candidate = None
+        elif old and old[1]["heat"] and old[1]["fact"]>0 and abs(old[1]["fact"]-30)>=4:
+            self.candidate = r["frame"]
+        if self.candidate is not None and r["frame"]-self.candidate >= 5:
+            self.pending, self.candidate = t,None
+            self.counts["alerts"] += 1
+            return "pending"
+        return "observing"
+
+    def append(self,row):
+        if self.path.is_symlink():
+            raise ValueError("unsafe path")
+        fs = os.statvfs(self.path.parent)
+        if fs.f_bavail*fs.f_frsize < 256*1024**2:
+            raise OSError("low space")
+        if self.path.exists() and self.path.stat().st_size >= 16*1024**2:
+            for i in range(7,0,-1):
+                prev = Path(str(self.path)+"."+str(i-1)) if i>1 else self.path
+                if prev.exists():
+                    os.replace(prev,str(self.path)+"."+str(i))
+        line = json.dumps(row,separators=(",",":"),allow_nan=False)+"\n"
+        fd = os.open(self.path,os.O_APPEND|os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"a") as out:
+            out.write(line)
+
+    def poll(self,rt):
+        t,wall = time.monotonic(),time.time()
+        try:
+            r = self.sample(rt,t)
+        except Exception:
+            r = None
+        state = self.step(t,r,wall)
+        row = dict(at=wall,mono=t,state=state,sample=r)
+        if state != self.view["state"] or t-self.saved >= 5:
+            try:
+                self.append(row)
+                self.saved = t
+                self.rows += 1
+                self.error = None
+            except Exception as exc:
+                self.error = type(exc).__name__
+        self.view = dict(row,counts=self.counts.copy(),last_event=self.event,
+                         stored=self.rows,error=self.error,diagnostic_only=True,
+                         write_authorized=False)
+
+    def run(self,rt):
+        while True:
+            try:
+                self.poll(rt)
+            except Exception as exc:
+                self.view = dict(state="gap",error=type(exc).__name__)
+            time.sleep(1)
+
+def _defrost_start(rt):
+    if getattr(rt,"_defrost_research",None) is None and rt.resume_path:
+        observer = _DefrostResearch(rt.resume_path.with_name(".adaptive-defrost-v2.jsonl"))
+        threading.Thread(target=observer.run,args=(rt,),daemon=True,name="defrost-research").start()
+        rt._defrost_research = observer
 
 
 def _nfw_start(runtime):
