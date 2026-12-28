@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "Adaptive diagnostic defrost detection and bounded 5s telemetry with RC6 native frame lifecycle fix",
-  "main_sha256": "da6c82b8055317fc26496dd9d0ba58ce9e3fc486f0aef287f8dc91fd2b2f9e2a",
+  "description": "V11 RC7: bounded paired heat counter rollback recovery for observation and separately labelled outcomes",
+  "main_sha256": "5d02702da521c02fe743724598d2d99d770d359cb2cffc51e8ece09c071a0dff",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "99068bebf1911a60e9176330b8c8777e9c73aabcd9dd3adb3a29f271b6455112",
-      "new_sha256": "40b0f50945426a5c744ae86dba971266d586a109cb5ea51f4771dd56d5885de9"
+      "old_sha256": "40b0f50945426a5c744ae86dba971266d586a109cb5ea51f4771dd56d5885de9",
+      "new_sha256": "384f5bf410e9fab403c7b8693039729f5b7f1c07b717b0160f7a909f44b7c159"
     }
   ]
 }
