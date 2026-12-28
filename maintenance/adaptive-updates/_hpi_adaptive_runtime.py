@@ -6126,10 +6126,21 @@ def _h11_estimated(base,preview):
                issued=preview.get('issued'),experimental_kwh=preview.get('heat_kwh'),
                expected_stops=preview.get('expected_stops'),off_minutes=preview.get('off_minutes'),
                v9_kwh=base.get('q'))
-    result=_h11_forecast(base,extra)
+    counter=base.get('status')=='estimated_counter_history'
+    if counter and (base.get('write_authorized') is not False
+                    or not base.get('counter_repairs')
+                    or preview.get('quality')!='estimated_history'
+                    or preview.get('training_quality')!='recovered_history'):
+        return None
+    # Reuse the numerical contract without promoting the source in place.
+    result=_h11_forecast(dict(base,status='shadow') if counter else base,extra)
     if not result or result['status']!='complete':return None
-    result.update(status='estimated_history',quality=preview['quality'],write_authorized=False,
-                  repairs=preview.get('repairs'),missing_fact_s=preview.get('missing_fact_s'))
+    result.update(status='estimated_history',
+                  quality='estimated_counter_history' if counter else preview['quality'],
+                  write_authorized=False,repairs=preview.get('repairs'),
+                  missing_fact_s=preview.get('missing_fact_s'))
+    if preview.get('training_quality'):result['training_quality']=preview['training_quality']
+    if counter:result['counter_repairs']=base['counter_repairs']
     return result
 
 def _h9_hourly_outcome(r):
@@ -6152,7 +6163,7 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
     import copy
     epoch=int(end.timestamp())
     recent=[h for h in excluded if 0<epoch-h<=48*3600]
-    if not recent:return None
+    if not recent:return None, _h9_estimated_history(rt,lib,history,excluded,end)
     h=max(recent)
     # Share at most 12 h of HA statistics across six windows, not six full scans.
     first=lib.utc(h)-6*lib.HOUR
@@ -6167,7 +6178,7 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
             for key,series in block.items():table[key].extend(series)
             lo=hi
     known={}
-    independent=copy.deepcopy(history)
+    independent=_h9_estimated_history(rt,lib,history,excluded,end)
     summaries=[]
     items=[]
     for i in range(1,7):
@@ -6190,6 +6201,8 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
                     when=lib.utc(row['start'])
                     if int(when.timestamp()) not in excluded or int(when.timestamp())==h:
                         independent[when]=dict(row)
+                        if int(when.timestamp())==h and row.get('counter_repair'):
+                            items.append(('counter_shadow_hour',h,dict(row)))
             entry=dict(end=int(close.timestamp()),net_kwh=round(sum(z['heat'] for z in rows),5),
                        quality=rep['quality'],write_authorized=False,repair=rep)
             items.append(('counter_shadow_window',entry['end'],entry))
@@ -6198,12 +6211,37 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
             continue
     report=dict(hour=h,windows=summaries,write_authorized=False,fit='no_supported_gap')
     if lib.utc(h) in independent and summaries:
-        weights=_h9_train(lib,independent,end)
-        items.append(('counter_shadow_weights',epoch,dict(weights=weights,write_authorized=False,
-                     quality='estimated_counter_history',hour=h)))
-        report.update(fit='ready',pairs=weights['samples'])
+        try:
+            weights=_h9_train(lib,independent,end)
+            items.append(('counter_shadow_weights',epoch,dict(weights=weights,write_authorized=False,
+                         quality='estimated_counter_history',hour=h)))
+            report.update(fit='ready',pairs=weights['samples'])
+        except (ValueError,KeyError,ArithmeticError) as exc:
+            report.update(fit='insufficient',error=type(exc).__name__)
     if items:_h9_ledger(rt,items)
-    return report
+    return report, independent
+
+
+def _h9_estimated_history(rt,lib,history,excluded,end):
+    # Archived independently validated repairs remain available across restarts
+    # and beyond the 48 h raw repair lookback. Never modify strict history.
+    import copy
+    out=copy.deepcopy(history)
+    for h in sorted(excluded):
+        when=lib.utc(h)
+        if not end-30*24*lib.HOUR<=when<end:continue
+        row=_h9_ledger(rt,lookup=('counter_shadow_hour',h))
+        if not isinstance(row,dict):continue
+        repair=row.get('counter_repair') or {}
+        try:row_start=lib.utc(row.get('start'))
+        except (ValueError,TypeError,AttributeError):continue
+        if (repair.get('hour')!=h or repair.get('quality')!='estimated_counter_history'
+                or repair.get('write_authorized') is not False
+                or not _ac03_num(repair.get('gap_estimate_kwh')) or repair['gap_estimate_kwh']<=0
+                or row_start!=when):
+            continue
+        out[when]=copy.deepcopy(row)
+    return out
 
 
 def _h9_counter_outcome(rt,r,rows):
@@ -6376,10 +6414,16 @@ class _H9Pilot(_LocalCHLease):
                 if estimate:canonical=dict(canonical,minute_estimate=estimate)
             elif estimate:canonical=estimate
             elif hourly:canonical=hourly
+        elif canonical and canonical['status']=='complete':
+            estimate=_h11_estimated(f,snapshot.get('v10_preview'))
+            if estimate:canonical=dict(canonical,minute_estimate=estimate)
         elif self.fit_state=='out_of_domain':
             canonical=_h11_hourly(f)
         elif self.fit_state=='estimated_counter_history':
+            estimate=_h11_estimated(f,snapshot.get('v10_preview'))
             canonical=_h11_hourly(f)
+            if canonical and estimate:canonical=dict(canonical,minute_estimate=estimate)
+            elif estimate:canonical=estimate
             if canonical is None and _ac03_num(f.get('q')) and 0<f['q']<=36:
                 canonical=dict(model='v11-unified',start=f['start'],issued=f['issued'],
                     net_kwh=f['q'],mean_kw=f['q']/6,final_room=f['final'],
@@ -6558,7 +6602,8 @@ class _H9Pilot(_LocalCHLease):
                 self.fit_state=f['status']
                 previous=epoch
                 try:
-                    self.counter_learning=_h9_counter_learning(self.rt,lib,end,history,excluded_hours,rows)
+                    self.counter_learning,estimated_history=_h9_counter_learning(self.rt,lib,end,history,excluded_hours,rows)
+                    self._h10_estimated_history=(epoch,estimated_history)
                 except Exception as diagnostic_error:
                     self.counter_learning=dict(fit='unavailable',error=type(diagnostic_error).__name__,write_authorized=False)
                 # Backfill already issued closed forecasts whose outcome was
@@ -6953,10 +6998,15 @@ def _h10_lib():
             stops=sum(f==0 and i>0 and rr[i-1][2]>0 for i,(u,v,f) in enumerate(rr))
             if rr[0][2]==0 and num(self.hz.at(a-1)) and self.hz.at(a-1)>0:stops+=1
             return minutes,stops
-        def six(self,t):
+        def six(self,t,recovered=False):
             start=t-6*H
             for s in self.s[:5]:s.numeric(start,t)
-            if not all(self.flags[i].const(start,t,x) for i,x in [(0,'off'),(1,'off'),(4,'0')]):
+            if not all(self.flags[i].const(start,t,x) for i,x in [(1,'off'),(4,'0')]):
+                raise ValueError('defrost, DHW, error or gap')
+            if recovered:
+                df=self.flags[0].cut(start,t)
+                if any(v not in ('off','on') for a,b,v in df):raise ValueError('unknown defrost')
+            elif not self.flags[0].const(start,t,'off'):
                 raise ValueError('defrost, DHW, error or gap')
             off,n=self.duty(start,t)
             recent,_=self.duty(t-H,t)
@@ -6967,11 +7017,14 @@ def _h10_lib():
                 try:pulses.append((a,self.pulse(a,up)))
                 except ValueError:continue
             f=self.hz.at(t-1)
-            return dict(off=off,stops=n,recent_off=recent,boosts=len(pulses),
+            result=dict(off=off,stops=n,recent_off=recent,boosts=len(pulses),
               loaded=sum(x['two_gap']>=3.5 for a,x in pulses),
               water_gap=self.wi.at(t-1)-c,flow_gap=self.wo.at(t-1)-c,
               return_trend=self.wi.at(t-1)-self.wi.at(t-15*M),running=float(f>0),
               recent_load=sum(max(0,x['two_gap']-3)*math.exp((a-t)/(20*M)) for a,x in pulses))
+            if recovered:
+                result['defrost_minutes']=sum(b-a for a,b,v in df if v=='on')/M
+            return result
     def score(model,x):
         val=model['bias']+sum(x[k]*v for k,v in model['coefficients'].items())
         if not math.isfinite(val):raise ValueError('bad value')
@@ -6987,7 +7040,7 @@ def _h10_lib():
             out.update(pulse_status='base_excluded');return out
         t=ms(base['start'])
         if t<weights['cutoff']:raise ValueError('weights from future')
-        try:x=trace.six(t)
+        try:x=trace.six(t,recovered=bool(weights.get('recovered')))
         except ValueError as ex:
             out.update(pulse_status='v9_only',reason_v10=str(ex));return out
         x.update(weather=base['outdoor_forecast_C'],v9=base['heat_kwh'])
@@ -7040,7 +7093,7 @@ def _h10_lib():
         copy.six(t)
         return copy,log
 
-    def training_copy(tr,lo,hi,output=False):
+    def training_copy(tr,lo,hi,output=False,recovered=False):
         """Isolated six-hour slice. Never look beyond the slice or bridge a missing block."""
         if hi-lo!=6*H:raise ValueError('duration')
         series=[]
@@ -7072,11 +7125,17 @@ def _h10_lib():
                     if not num(l) or not num(r):raise ValueError('non numeric')
                     if i==0 and (min(l,r)<0 or (l==0)!=(r==0) or
                                  (l>0 and (b-a>5000 or abs(l-r)>5))):
-                        raise ValueError('uncertain compressor phase')
+                        # Sub-second telemetry restart between two positive Hz
+                        # values: same phase, bounded interpolation; count
+                        # remains censored if any FACT output was repaired.
+                        if not (recovered and 0<l<=120 and 0<r<=120 and
+                                b-a<=1100 and abs(l-r)<=20):
+                            raise ValueError('uncertain compressor phase')
                     if i and abs(l-r)>{1:.5,2:.5,3:0,4:.5}[i]:raise ValueError('jump')
                     val=(l+r)/2
                 else:
-                    if l!=r or l!={5:'off',6:'off',9:'0'}[i]:raise ValueError('mode')
+                    allowed=('off','on') if recovered and i==5 else ({5:'off',6:'off',9:'0'}[i],)
+                    if l!=r or l not in allowed:raise ValueError('mode')
                     val=l
                 fixed.append((a,b,val))
                 repairs.append((i,a,b,val))
@@ -7086,17 +7145,24 @@ def _h10_lib():
             if i>=5 and not any(k==0 and u-2000<=a and b<=z+2000 for k,u,z,_ in repairs):
                 raise ValueError('isolated missing flag')
         derived=Trace(series)
-        if not all(derived.flags[i].const(lo,hi,v) for i,v in [(0,'off'),(1,'off'),(4,'0')]):
+        if not all(derived.flags[i].const(lo,hi,v) for i,v in [(1,'off'),(4,'0')]):
+            raise ValueError('mode')
+        if recovered:
+            if any(v not in ('off','on') for a,b,v in derived.flags[0].cut(lo,hi)):
+                raise ValueError('unknown defrost')
+        elif not derived.flags[0].const(lo,hi,'off'):
             raise ValueError('mode')
         return derived,repairs
 
     def learned_preview(base,tr,w,prev):
         t=ms(base['start'])
-        copy,gaps=training_copy(tr,t-6*H,t)
+        recovered=bool(w.get('recovered'))
+        copy,gaps=training_copy(tr,t-6*H,t,recovered=recovered)
         out=enrich(base,copy,w)
         if out['pulse_status']!='shadow':raise ValueError('excluded')
-        return dict(start=base['start'],quality='estimated_history' if gaps else 'observed_inputs',
+        return dict(start=base['start'],quality='estimated_history' if gaps or recovered else 'observed_inputs',
                     write_authorized=False,training_allowed=False,repairs=len(gaps),
+                    training_quality='recovered_history' if recovered else 'bounded_gaps',
                     missing_fact_s=sum(b-a for i,a,b,v in gaps if i==0)/1000,
                     **cycle_estimate(copy,t,out,prev))
     def cycle_estimate(tr,t,out,prev):
@@ -7319,15 +7385,17 @@ def _h10_rhythm(p,tr,t,up):
     return dict(at=t/1000,previous_at=prev/1000,interval_min=round((t-prev)/p.M,3),
                 next_if_continuing=(t+t-prev)/1000,conditional=True)
 
-def _h10_train(lib,p,history,tr,cut,augmented=False):
+def _h10_train(lib,p,history,tr,cut,augmented=False,recovered=False):
     """Replay only settled labels. Use an extra two-hour washout after excluded hours."""
     H=p.H
     clean={round(t.timestamp()*1000):r for t,r in history.items()
            if r['electric']>0 and 0<=r['airwell']<.04 and round(t.timestamp()*1000)+H<=cut}
     def covered(a,b):
         return all(t in clean for t in range(a//H*H-2*H,b,H))
+    if recovered and not augmented:raise ValueError('recovered requires estimated fit')
     if augmented:
         weights=dict(cutoff=cut,repairs={},origins=[],partial=0)
+        if recovered:weights.update(recovered=True,write_authorized=False,counter_origins=[],defrost_origins=[])
     else:
         rows=[]
         for t,up in tr.boosts(cut-9*24*H,cut):
@@ -7344,11 +7412,12 @@ def _h10_train(lib,p,history,tr,cut,augmented=False):
         try:
             inp=target=tr
             if augmented:
-                inp,gi=p.training_copy(tr,t-6*H,t)
-                target,go=p.training_copy(tr,t,t+6*H,True)
-            x=inp.six(t)
+                inp,gi=p.training_copy(tr,t-6*H,t,recovered=recovered)
+                target,go=p.training_copy(tr,t,t+6*H,True,recovered=recovered)
+            x=inp.six(t,recovered=recovered)
             off,count=target.duty(t,t+6*H)
-            if not all(target.flags[i].const(t,t+6*H,s) for i,s in [(0,'off'),(1,'off'),(4,'0')]):continue
+            if not all(target.flags[i].const(t,t+6*H,s) for i,s in [(1,'off'),(4,'0')]):continue
+            if not recovered and not target.flags[0].const(t,t+6*H,'off'):continue
             when=lib.utc(t/1000)
             if baseline is None or t-refit>=24*H:
                 baseline=_h9_train(lib,history,when)
@@ -7368,7 +7437,11 @@ def _h10_train(lib,p,history,tr,cut,augmented=False):
             if augmented:
                 for i,a,b,v in gi+go:weights['repairs'][str(i)+':'+str(a)]=[b,v]
                 missing=sum(b-a for i,a,b,v in go if i==0)/p.M
-                if gi or go:weights['partial']+=1
+                counter=recovered and any(clean[u].get('counter_repair') for u in range(t-6*H,t+6*H,H))
+                if counter:weights['counter_origins'].append(t)
+                if recovered and (x['defrost_minutes']>0 or
+                        not target.flags[0].const(t,t+6*H,'off')):weights['defrost_origins'].append(t)
+                if gi or go or counter:weights['partial']+=1
                 lower=off-sum(b-a for i,a,b,v in go if i==0 and v==0)/p.M
                 off=lower+missing/2
                 if missing:count=None
@@ -7378,6 +7451,7 @@ def _h10_train(lib,p,history,tr,cut,augmented=False):
                 actual_off=off,actual_count=count))
         except (ValueError,KeyError,ArithmeticError):continue
     keys='off stops recent_off boosts loaded water_gap flow_gap return_trend running recent_load weather v9'.split()
+    if recovered:keys.insert(-1,'defrost_minutes')
     counts=[r for r in samples if r['actual_count'] is not None]
     energy_rows=[r for r in samples if r['in_domain']]
     if len(energy_rows)>=12 and len(counts)>=12:
@@ -7479,9 +7553,16 @@ class _H10Shadow:
         shared=getattr(pilot,'_h10_history',None)
         if not shared:return
         epoch,history=shared
+        est=getattr(pilot,'_h10_estimated_history',None)
+        aug_history=history
+        if est and est[0]>=epoch:
+            aug_history=est[1]
+        signature=tuple(sorted(int(t.timestamp()) for t,r in aug_history.items() if r.get('counter_repair')))
+        changed=signature!=getattr(self,'recovered_signature',())
         now=time.time()
-        if now>=self.next_fit and (not self.weights or epoch*1000-self.weights['cutoff']>=24*p.H):
+        if (now>=self.next_fit or changed) and (not self.weights or changed or epoch*1000-self.weights['cutoff']>=24*p.H):
             self.next_fit=now+3600
+            self.recovered_signature=signature
             self.publish(fit='training')
             try:
                 cut=epoch*1000
@@ -7496,12 +7577,14 @@ class _H10Shadow:
                     self.publish(hourly_duty_fit='insufficient')
                 w=_h10_train(lib,p,history,trace,cut)
                 try:
-                    aug=_h10_train(lib,p,history,trace,cut,augmented=True)
+                    aug=_h10_train(lib,p,aug_history,trace,cut,augmented=True,recovered=True)
                     if 'off' not in aug:raise ValueError('short training history')
                     self.record([('v10_gap_weights',epoch,aug)])
-                    w['augmented']={k:aug[k] for k in ('cutoff','off','count','residual','windows')}
+                    w['augmented']={k:aug[k] for k in ('cutoff','off','count','residual','windows','recovered')}
                     self.publish(gap_fit='ready',gap_windows=aug['windows'],gap_partial=aug['partial'],gap_last=aug['origins'][-1][0]//1000,
-                                 gap_counts=aug['count']['n'],gap_repairs=len(aug['repairs']))
+                                 gap_counts=aug['count']['n'],gap_repairs=len(aug['repairs']),
+                                 gap_counter_windows=len(aug['counter_origins']),gap_defrost_windows=len(aug['defrost_origins']))
+                    self.recovered_signature=signature
                 except Exception as exc:
                     self.publish(gap_fit='excluded_'+type(exc).__name__)
                 self.record([('v10_weights',epoch,w),
@@ -7523,11 +7606,37 @@ class _H10Shadow:
         f=pilot.forecast
         if self.summary.get('preview_hour')!=hour:
             self.publish(preview_hour=hour,preview=None)
-        if not f or f['start']!=hour or f['status']!='shadow' or pilot.fit_state!='shadow':
+        if (f and f['start']==hour and f['status']=='estimated_counter_history'
+                and pilot.fit_state=='estimated_counter_history'):
+            preview=self.summary.get('preview') or {}
+            aug=w.get('augmented') or {}
+            if not aug.get('recovered'):
+                self.publish(status='base_estimated_counter_history',forecast=None,preview=None)
+            elif ((preview.get('base_issued')!=f.get('issued') or preview.get('quality')=='excluded')
+                    and now>=self.next_forecast):
+                self.next_forecast=now+300
+                try:
+                    tr,_=_h10_trace(rt,lib,p,hour*1000-6*p.H-p.M,hour*1000)
+                    base=dict(status='shadow',start=lib.utc(hour).isoformat(),heat_kwh=f['q'],
+                              outdoor_forecast_C=f['mean_out'])
+                    preview=p.learned_preview(base,tr,aug,f.get('prev_heat'))
+                except Exception as exc:
+                    preview=dict(quality='excluded',reason=str(exc)[:100],write_authorized=False)
+                preview.update(origin=hour,base_issued=f.get('issued'),issued=int(time.time()))
+                estimated=_h11_estimated(f,preview)
+                if estimated:
+                    previous=self.lookup('v11_estimated_forecast',hour)
+                    if previous is None or previous.get('issued')!=estimated['issued']:
+                        self.record([('v11_estimated_forecast',hour,estimated)])
+                self.publish(status='base_estimated_counter_history',forecast=None,preview=preview)
+            else:
+                self.publish(status='base_estimated_counter_history',forecast=None)
+        elif not f or f['start']!=hour or f['status']!='shadow' or pilot.fit_state!='shadow':
             self.publish(status='base_'+pilot.fit_state,forecast=None,preview=None)
         elif 'off' not in w:
             self.publish(status='few_windows',forecast=None,preview=None)
-        elif (self.summary.get('forecast') or {}).get('start')!=hour and now>=self.next_forecast:
+        elif ((self.summary.get('forecast') or {}).get('base_issued')!=f.get('issued')
+              and now>=self.next_forecast):
             self.next_forecast=now+300
             try:
                 tr,_=_h10_trace(rt,lib,p,hour*1000-6*p.H-p.M,hour*1000)
@@ -7553,7 +7662,7 @@ class _H10Shadow:
                 except Exception as exc:
                     preview=dict(quality='excluded',reason=str(exc)[:100],write_authorized=False)
                 preview.update(origin=hour,base_issued=f.get('issued'),issued=int(time.time()))
-                estimated=_h11_estimated(f,preview) if forecast is None else None
+                estimated=_h11_estimated(f,preview)
                 if estimated:
                     # Immutable first preview outcome is scored separately from
                     # strict forecasts. Retain each distinct base revision.
