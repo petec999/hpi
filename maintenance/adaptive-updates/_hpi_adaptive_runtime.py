@@ -2616,7 +2616,7 @@ class Runtime:
                 blocker="Brak pełnego, świeżego odczytu pompy lub GPIO"
             if self.pending is not None:
                 blocker="Oczekiwanie na potwierdzenie poprzedniego polecenia"
-            return dict(self.status,adaptive_v9=_h9_report(self),indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
+            return dict(self.status,defrost_research=getattr(getattr(self,"_defrost_research",None),"view",None),adaptive_v9=_h9_report(self),indoor_event=self._indoor_event.report() if hasattr(self,"_indoor_event") else None,
                         local_ch_lease=self._ch_lease.plus_report() if hasattr(self,"_ch_lease") else None,
                         local_ch_minus_lease=self._ch_minus_lease.report() if hasattr(self,"_ch_minus_lease") else None,capacity_live=capacity_live,curve_shadow=_ac03_view(self),frame_gate_audit=_da_frame_audit_view(self),capacity_learning=self.capacity_learning.summary(include_rows=False),storage_diagnostics=self.storage_diagnostics(),control=self.control,mode=actual,relay=relay,
                         risk_pl=self.RISK_NAMES.get(self.status.get("risk")),control_pl=self.OWNER_NAMES.get(self.control),
@@ -3927,6 +3927,8 @@ class _DefrostResearch:
         self.counts = dict(alerts=0, matched=0, missed=0, false=0, censored=0, starts=0)
         self.view = dict(state="waiting")
         self.saved = self.rows = 0
+        self.last_interval_s = None
+        self.missing_sat = self.empty = 0
         self.error = self.event = None
 
     @staticmethod
@@ -3951,6 +3953,16 @@ class _DefrostResearch:
                     break
             except (TypeError, ValueError):
                 continue
+        if sat is None:
+            # Native HaierPi pair [set, actual]. No synthetic substitute.
+            try:
+                pair = rt.raw("tsatps")
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 and not isinstance(pair[1], bool):
+                    value = float(pair[1])
+                    if math.isfinite(value) and -80 <= value <= 100:
+                        sat = value
+            except (TypeError, ValueError, OverflowError):
+                pass
         defrost = bool(h[0]&0x2000)
         heat = (a[0]&7)==5 and str(p.Get3way(list(h))).upper()=="CH" and str(
             rt.raw("ch_heating")).lower() in ("on","true","1") and not (h[0]&255)
@@ -4029,6 +4041,11 @@ class _DefrostResearch:
         if state != self.view["state"] or t-self.saved >= 5:
             try:
                 self.append(row)
+                self.last_interval_s = round(t-self.saved,3) if self.rows else None
+                if r is None:
+                    self.empty += 1
+                elif r.get('tsatpsact') is None:
+                    self.missing_sat += 1
                 self.saved = t
                 self.rows += 1
                 self.error = None
@@ -4036,6 +4053,7 @@ class _DefrostResearch:
                 self.error = type(exc).__name__
         self.view = dict(row,counts=self.counts.copy(),last_event=self.event,
                          stored=self.rows,error=self.error,diagnostic_only=True,
+                         last_interval_s=self.last_interval_s,empty=self.empty,missing_sat=self.missing_sat,
                          write_authorized=False)
 
     def run(self,rt):
@@ -5759,6 +5777,32 @@ def _h9_counter_candidate(lib,payload,end):
     return t
 
 
+def _h9_gap_energy(lib,raw,gt,nt,bucket):
+    """Trapezoid only between corroborated meter and power edges, never an owner input."""
+    values=raw.get('sensor.haier_bilans_moc_grzania',[])
+    if not values:return 0.,0.,0.
+    try:
+        # A long unchanged power interval alone is insufficient. The meter must
+        # stop advancing at its left edge and both counters must then roll back.
+        meter=raw[lib.SENSORS['gross']]
+        prior=next(lib.utc(x['start']) for x in meter if lib.utc(x['end'])==gt)
+        for i,(left,right) in enumerate(zip(values,values[1:])):
+            a,b=lib.utc(left['start']),lib.utc(right['start'])
+            if abs((b-nt).total_seconds())>2:continue
+            duration=(b-a).total_seconds()
+            if (i==0 or lib.utc(left['end'])!=b or not 30<=duration<=480
+                    or abs((prior-a).total_seconds())>2 or not a<gt<=b
+                    or not bucket-lib.HOUR/12<=a<bucket<=b<bucket+lib.HOUR/12):
+                continue
+            p,q=float(left['state']),float(right['state'])
+            if not (0<p<=12 and 0<q<=12 and abs(p-q)<=.25*max(p,q)):continue
+            dt=(bucket-a).total_seconds()
+            return duration*(p+q)/7200,(p*dt+(q-p)*dt**2/(2*duration))/3600,duration
+    except (TypeError,KeyError,ValueError,StopIteration,OverflowError):
+        pass
+    return 0.,0.,0.
+
+
 def _h9_recover_counters(lib,payload,end,raw,bucket):
     """Repair only a bounded, independently corroborated common counter offset.
 
@@ -5794,6 +5838,13 @@ def _h9_recover_counters(lib,payload,end,raw,bucket):
             if len(neg)!=1 or not bucket<=neg[0][0]<bucket+step or not .01<neg[0][1]<=1.5:
                 raise ValueError('not an isolated bounded raw rollback')
             jumps[key]=neg[0]
+        if lib.utc(spans[0]['start'])!=bucket-step or prev[1]!=bucket+2*step:
+            raise ValueError('raw counter coverage mismatch')
+        fine=payload['5minute'][lib.SENSORS[key]]
+        for edge,value in ((bucket-2*step,float(spans[0]['state'])),(bucket+step,prev[2])):
+            states=[x.get('state') for x in fine if lib.utc(x['start'])==edge]
+            if len(states)!=1 or not lib.num(states[0]) or abs(states[0]-value)>.005001:
+                raise ValueError('raw counter boundary mismatch')
     gt,g=jumps['gross']; nt,n=jumps['heat']
     if abs((gt-nt).total_seconds())>60 or abs(g-n)>.01:
         raise ValueError('raw counter rollback mismatch')
@@ -5840,20 +5891,23 @@ def _h9_recover_counters(lib,payload,end,raw,bucket):
             err=sum(tab['heat'][t]['change']-tab['gross'][t]['change']+tab['loss'][t]['change']
                     for t in (bucket,bucket+step))
             if abs(err)>.005001:raise ValueError('asynchronous balance not closed')
-    # Each amount is the observed discontinuity, not an estimate of unlogged
-    # generation before the reset. Bound it relative to the repaired window.
+    gap,partial,span=_h9_gap_energy(lib,raw,gt,nt,bucket)
+    if gap and bucket.minute==0:gap=partial=span=0.  # never change an earlier hour
+    # Bound total estimated energy, including any independently supported gap.
     raw_heat=sum(tables['hour']['heat'][start+i*lib.HOUR]['change'] for i in range(6))
-    if not 0<raw_heat+n<=36 or n>.10*(raw_heat+n):
+    if not 0<raw_heat+n+gap<=36 or n+gap>.10*(raw_heat+n+gap):
         raise ValueError('counter offset exceeds window budget')
 
     fixed=copy.deepcopy(payload)
     for period,delta,count,at in (('hour',lib.HOUR,6,bad_hour),('5minute',step,72,bucket)):
         tab={key:{lib.utc(r['start']):r for r in fixed[period][lib.SENSORS[key]]} for key in keys}
-        for key,amount in (('gross',g),('heat',n)):
+        for key,amount in (('gross',g+gap),('heat',n+gap)):
             for i in range(count):
                 t=start+i*delta
                 if t>=at:tab[key][t]['state']+=amount
         if period=='5minute':
+            if partial:
+                for key in ('gross','heat'):tab[key][bucket-step]['state']+=partial
             # Align just the affected net boundary to the independent
             # gross-minus-loss boundary. The following boundary is unchanged;
             # redistribution across two fine slots preserves the hourly sum.
@@ -5864,15 +5918,16 @@ def _h9_recover_counters(lib,payload,end,raw,bucket):
         for key in ('gross','heat'):
             for i in range(count):
                 t=start+i*delta
-                if t>=at:
+                if t>=at or (period=='5minute' and partial and t==bucket-step):
                     tab[key][t]['change']=tab[key][t]['state']-tab[key][t-delta]['state']
     rows,last=lib.parse(fixed,end)
     repair=dict(hour=int(bad_hour.timestamp()),bucket=bucket.isoformat(),
                 gross_at=gt.isoformat(),net_at=nt.isoformat(),
                 gross_offset_kwh=round(g,6),net_offset_kwh=round(n,6),
-                raw_net_kwh=round(raw_heat,6),estimated_net_kwh=round(raw_heat+n,6),
+                raw_net_kwh=round(raw_heat,6),estimated_net_kwh=round(raw_heat+n+gap,6),
+                gap_estimate_kwh=round(gap,6),gap_s=round(span,3),
                 quality='estimated_counter_history',write_authorized=False,
-                method='paired_raw_offset_no_missing_energy_imputation')
+                method='paired_offset_power_interpolation' if gap else 'paired_raw_offset_no_missing_energy_imputation')
     for r in rows:
         if lib.utc(r['start'])==bad_hour:r['counter_repair']=repair
     return rows,last
@@ -5903,7 +5958,7 @@ def _h9_counter_scan(rt,lib,end):
 
 def _h9_counter_raw(rt,lib,bucket):
     root,headers=rt._indoor_event._minus_ha_probe
-    body=dict(entity_id=[lib.SENSORS[key] for key in ('gross','heat','loss')],
+    body=dict(entity_id=[lib.SENSORS[key] for key in ('gross','heat','loss')]+['sensor.haier_bilans_moc_grzania'],
               start_time=(bucket-lib.HOUR/12).isoformat(),
               end_time=(bucket+lib.HOUR/6).isoformat(),allow_truncation=False)
     with rt.g['requests'].post(root+'/api/services/recorder/get_history?return_response',
@@ -6092,13 +6147,72 @@ def _h9_hourly_outcome(r):
     result['selected_model']=hourly.get('selected_model','thermal')
     return result
 
+def _h9_counter_learning(rt,lib,end,history,excluded,current):
+    """Independent refit and observed windows. No overwrite of control weights or forecast."""
+    import copy
+    epoch=int(end.timestamp())
+    recent=[h for h in excluded if 0<epoch-h<=48*3600]
+    if not recent:return None
+    h=max(recent)
+    # Share at most 12 h of HA statistics across six windows, not six full scans.
+    first=lib.utc(h)-6*lib.HOUR
+    last=min(end,lib.utc(h)+6*lib.HOUR)
+    payload={}
+    for period in ('hour','5minute'):
+        table=payload[period]={key:[] for key in lib.IDS}
+        lo=first
+        while lo<last:
+            hi=min(last,lo+3*lib.HOUR)
+            block=_h9_stats(rt,lib,lo,hi,period)
+            for key,series in block.items():table[key].extend(series)
+            lo=hi
+    known={}
+    independent=copy.deepcopy(history)
+    summaries=[]
+    items=[]
+    for i in range(1,7):
+        close=lib.utc(h)+i*lib.HOUR
+        if close>last:break
+        try:
+            if close==end and any(r.get('counter_repair') for r in current):
+                rows=current
+            else:
+                section={p:{k:[v for v in vv if close-7*lib.HOUR<=lib.utc(v['start'])<close]
+                         for k,vv in tab.items()} for p,tab in payload.items()}
+                b=_h9_counter_candidate(lib,section,close)
+                if b is None:continue
+                if b not in known:known[b]=_h9_counter_raw(rt,lib,b)
+                rows,_=_h9_recover_counters(lib,section,close,known[b],b)
+            rep=next(r['counter_repair'] for r in rows if r.get('counter_repair'))
+            if rep['hour']!=h:continue
+            if rep.get('gap_estimate_kwh',0)>0:
+                for row in rows:
+                    when=lib.utc(row['start'])
+                    if int(when.timestamp()) not in excluded or int(when.timestamp())==h:
+                        independent[when]=dict(row)
+            entry=dict(end=int(close.timestamp()),net_kwh=round(sum(z['heat'] for z in rows),5),
+                       quality=rep['quality'],write_authorized=False,repair=rep)
+            items.append(('counter_shadow_window',entry['end'],entry))
+            summaries.append(dict(end=entry['end'],kwh=entry['net_kwh']))
+        except (ValueError,KeyError,TypeError,StopIteration):
+            continue
+    report=dict(hour=h,windows=summaries,write_authorized=False,fit='no_supported_gap')
+    if lib.utc(h) in independent and summaries:
+        weights=_h9_train(lib,independent,end)
+        items.append(('counter_shadow_weights',epoch,dict(weights=weights,write_authorized=False,
+                     quality='estimated_counter_history',hour=h)))
+        report.update(fit='ready',pairs=weights['samples'])
+    if items:_h9_ledger(rt,items)
+    return report
+
+
 def _h9_counter_outcome(rt,r,rows):
     repairs=[z['counter_repair'] for z in rows if z.get('counter_repair')]
     if not repairs and not r.get('counter_repairs'):return None
     actual=sum(z['heat'] for z in rows)
     liw=sum(z['electric'] for z in rows)
     result=dict(start=r['start'],issued=r['issued'],actual_estimate_kwh=round(actual,6),
-                raw_net_kwh=round(actual-sum(z['net_offset_kwh'] for z in repairs),6),
+                raw_net_kwh=round(actual-sum(z['net_offset_kwh']+z.get('gap_estimate_kwh',0.) for z in repairs),6),
                 gross_estimate_kwh=round(sum(z['gross'] for z in rows),6),
                 loss_kwh=round(sum(z['loss'] for z in rows),6),
                 liw_kwh=round(liw,6),actual_room=rows[-1]['room'],
@@ -6284,7 +6398,8 @@ class _H9Pilot(_LocalCHLease):
                         dict(domain_preview=f.get('domain_preview'),domain_outcome=getattr(self,'domain_result',None),
                              recent_origins=getattr(self,'recent_origins',[]),v10_preview=snapshot.get('v10_preview'),
                              counter_repairs=f.get('counter_repairs'),
-                             counter_recovered_outcomes=getattr(self,'counter_recovered_outcomes',[])),
+                             counter_recovered_outcomes=getattr(self,'counter_recovered_outcomes',[]),
+                             counter_learning=getattr(self,'counter_learning',None)),
                     decision=dict(mode='joint',algorithm='v11-unified',owner='v9',v10_authorizes_down=True,last=self.decision),
                     merged_archive=self.archive,merged_imported=self.imported,
                     merged_forecast=_h9_join(f,getattr(self.rt,'_h10_snapshot',{}).get('v10_forecast')) if self.fit_state=='shadow' else None,
@@ -6442,6 +6557,10 @@ class _H9Pilot(_LocalCHLease):
                 self.forecast=f
                 self.fit_state=f['status']
                 previous=epoch
+                try:
+                    self.counter_learning=_h9_counter_learning(self.rt,lib,end,history,excluded_hours,rows)
+                except Exception as diagnostic_error:
+                    self.counter_learning=dict(fit='unavailable',error=type(diagnostic_error).__name__,write_authorized=False)
                 # Backfill already issued closed forecasts whose outcome was
                 # blocked by this repair. Never issue a retroactive forecast.
                 # Bounded by six aligned overlapping windows per incident.
@@ -6469,6 +6588,8 @@ class _H9Pilot(_LocalCHLease):
                     self.archive='error_'+type(exc).__name__
                 self.fit_state='unavailable_'+type(exc).__name__
                 self.fit_detail=next((k for k in ('Brak średniej','Granice liczników','Cofnięcie licznika','Bilans netto','Niespójność danych','Niepełny zakres','Luka lub duplikat','incomplete_live_statistics','short_history','Błędny bilans','Prognoza poza zakresem') if str(exc).startswith(k)),type(exc).__name__)
+                if type(exc) is ValueError and str(exc).startswith(('counter ','raw counter ','unpaired gross/','multiple counter ','unrelated counter ','Cofnięcie licznika ','Bilans netto','invalid raw history','asynchronous balance','loss not flat','unrelated energy','not an isolated')):
+                    self.fit_detail=str(exc)[:108]
                 time.sleep(300)
 
     def base_ok(self,base,wall):
