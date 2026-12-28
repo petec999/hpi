@@ -5387,7 +5387,7 @@ def _h9_fit(rows, features, label, alpha, half=None):
     beta=[v[-1]/d for v,d in zip(a,sd)]
     return dict(bias=y-sum(m*b for m,b in zip(mu,beta)),weights=dict(zip(features,beta)))
 
-def _h9_train(lib,hours,end):
+def _h9_train(lib,hours,end,audit_recovered=False):
     """Fit locally on a rolling window. Future labels are excluded for each weather feature."""
     wx_keys=['last','rise','rise6','sin','cos']
     rc=dict(lib.DEFAULT,ca=8.,cm=40.,qa=.2,obs=.08)
@@ -5419,10 +5419,14 @@ def _h9_train(lib,hours,end):
         raise ValueError('short_history')
     limits={k:[min(v[k] for v in examples),max(v[k] for v in examples)]
             for k in ('room_C','room_change','outside_3h','forecast_C')}
-    return dict(recent_origins=[int(v['origin'].timestamp()) for v in examples[-24:]],version='8.0',trained_through=end.isoformat(),kalman=True,rc=rc,samples=len(examples),
+    result=dict(recent_origins=[int(v['origin'].timestamp()) for v in examples[-24:]],version='8.0',trained_through=end.isoformat(),kalman=True,rc=rc,samples=len(examples),
                 limits=limits,weather=_h9_fit(weather,wx_keys,'delta',50),
                 energy=_h9_fit(examples,lib.ENERGY,'net',40,168),
                 room=_h9_fit(examples,lib.ROOM,'change',40,672))
+    if audit_recovered:
+        membership={int(t.timestamp()):[int(x['origin'].timestamp()) for x in examples if x['origin']-6*lib.HOUR<=t<x['origin']+6*lib.HOUR] for t,r in sorted(hours.items()) if r.get('counter_repair')}
+        result['recovered_audit']=dict(hours=membership,origins=sorted({o for vs in membership.values() for o in vs}),omitted_hours=[h for h,vs in membership.items() if not vs])
+    return result
 
 def _h9_regime_features(lib,t,rows,wx,curve):
     x=lib.inputs(t,rows)
@@ -6163,7 +6167,9 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
     import copy
     epoch=int(end.timestamp())
     recent=[h for h in excluded if 0<epoch-h<=48*3600]
-    if not recent:return None, _h9_estimated_history(rt,lib,history,excluded,end)
+    if not recent:
+        independent=_h9_estimated_history(rt,lib,history,excluded,end)
+        return _h9_recovered_refit(rt,lib,end,independent,[],None,[]),independent
     h=max(recent)
     # Share at most 12 h of HA statistics across six windows, not six full scans.
     first=lib.utc(h)-6*lib.HOUR
@@ -6209,17 +6215,37 @@ def _h9_counter_learning(rt,lib,end,history,excluded,current):
             summaries.append(dict(end=entry['end'],kwh=entry['net_kwh']))
         except (ValueError,KeyError,TypeError,StopIteration):
             continue
+    return _h9_recovered_refit(rt,lib,end,independent,summaries,h,items),independent
+
+
+def _h9_recovered_refit(rt,lib,end,independent,summaries,h,items):
+    epoch=int(end.timestamp())
     report=dict(hour=h,windows=summaries,write_authorized=False,fit='no_supported_gap')
-    if lib.utc(h) in independent and summaries:
+    if any(row.get('counter_repair') for row in independent.values()):
         try:
-            weights=_h9_train(lib,independent,end)
+            weights=_h9_train(lib,independent,end,audit_recovered=True)
+            proof=weights['recovered_audit']
             items.append(('counter_shadow_weights',epoch,dict(weights=weights,write_authorized=False,
                          quality='estimated_counter_history',hour=h)))
-            report.update(fit='ready',pairs=weights['samples'])
+            items.append(('v11_recovered_training_audit',epoch,proof))
+            report.update(fit='ready',pairs=weights['samples'],recovered_audit=proof,_weights=weights)
         except (ValueError,KeyError,ArithmeticError) as exc:
             report.update(fit='insufficient',error=type(exc).__name__)
     if items:_h9_ledger(rt,items)
-    return report, independent
+    return report
+
+
+def _h11_recovered_thermal(lib,end,rows,last,table,weights,snapshot=None):
+    """Diagnostic V11 forecast from expanded fit; strict V9 is untouched."""
+    proof=weights.get('recovered_audit') or {}
+    if not proof.get('origins'):return None
+    pred=lib.predict(end,rows,last,weights,table=table,snapshot=snapshot)
+    q=pred.get('raw_kwh'); final=pred.get('raw_room_C')
+    if not all(_ac03_num(x) for x in (q,final)) or not 0<q<=36:return None
+    return dict(model='v11-recovered-thermal',start=int(end.timestamp()),issued=time.time(),
+                net_kwh=q,mean_kw=q/6,final_room=final,domain=pred['status'],
+                quality='estimated_recovered_training',training_pairs=weights['samples'],
+                recovered_origins=proof['origins'],write_authorized=False)
 
 
 def _h9_estimated_history(rt,lib,history,excluded,end):
@@ -6432,6 +6458,8 @@ class _H9Pilot(_LocalCHLease):
             if canonical:
                 canonical.update(status='estimated_history',quality='estimated_counter_history',
                                  counter_repairs=f['counter_repairs'],write_authorized=False)
+        if canonical and f.get('recovered_thermal'):
+            canonical=dict(canonical,recovered_thermal=f['recovered_thermal'])
         return dict(state=self.state,reason=self.reason,fit=self.fit_state,model='v11-unified',
                     unified_forecast=canonical,authoritative_heat_kwh=authoritative,
                     room_floor=self.FLOOR,outcome=self.outcome,forecast_start=f.get('start'),
@@ -6604,6 +6632,16 @@ class _H9Pilot(_LocalCHLease):
                 try:
                     self.counter_learning,estimated_history=_h9_counter_learning(self.rt,lib,end,history,excluded_hours,rows)
                     self._h10_estimated_history=(epoch,estimated_history)
+                    extended=self.counter_learning.pop('_weights',None) if self.counter_learning else None
+                    if extended:
+                        self.rt.g['logging'].info('ADAPTIVE_RC9_V11_TRAINING %s',json.dumps(self.counter_learning['recovered_audit'],sort_keys=True))
+                        try:
+                            estimate=_h11_recovered_thermal(lib,end,rows,last,table[-6:],extended,(hourly or {}).get('weather_snapshot'))
+                            if estimate:
+                                f['recovered_thermal']=estimate
+                                _h9_ledger(self.rt,[('v11_recovered_thermal_forecast',epoch,estimate)])
+                        except (ValueError,KeyError,ArithmeticError,TypeError) as exc:
+                            self.counter_learning['forecast_error']=type(exc).__name__
                 except Exception as diagnostic_error:
                     self.counter_learning=dict(fit='unavailable',error=type(diagnostic_error).__name__,write_authorized=False)
                 # Backfill already issued closed forecasts whose outcome was
@@ -7395,7 +7433,7 @@ def _h10_train(lib,p,history,tr,cut,augmented=False,recovered=False):
     if recovered and not augmented:raise ValueError('recovered requires estimated fit')
     if augmented:
         weights=dict(cutoff=cut,repairs={},origins=[],partial=0)
-        if recovered:weights.update(recovered=True,write_authorized=False,counter_origins=[],defrost_origins=[])
+        if recovered:weights.update(recovered=True,write_authorized=False,counter_origins=[],defrost_origins=[],recovered_membership={},recovered_count_origins=[],recovered_energy_origins=[])
     else:
         rows=[]
         for t,up in tr.boosts(cut-9*24*H,cut):
@@ -7438,7 +7476,12 @@ def _h10_train(lib,p,history,tr,cut,augmented=False,recovered=False):
                 for i,a,b,v in gi+go:weights['repairs'][str(i)+':'+str(a)]=[b,v]
                 missing=sum(b-a for i,a,b,v in go if i==0)/p.M
                 counter=recovered and any(clean[u].get('counter_repair') for u in range(t-6*H,t+6*H,H))
-                if counter:weights['counter_origins'].append(t)
+                if counter:
+                    weights['counter_origins'].append(t)
+                    for u in range(t-6*H,t+6*H,H):
+                        if clean[u].get('counter_repair'):weights['recovered_membership'].setdefault(str(u),[]).append(t)
+                    if pred['status']=='shadow':weights['recovered_energy_origins'].append(t)
+                    if not missing:weights['recovered_count_origins'].append(t)
                 if recovered and (x['defrost_minutes']>0 or
                         not target.flags[0].const(t,t+6*H,'off')):weights['defrost_origins'].append(t)
                 if gi or go or counter:weights['partial']+=1
@@ -7580,6 +7623,9 @@ class _H10Shadow:
                     aug=_h10_train(lib,p,aug_history,trace,cut,augmented=True,recovered=True)
                     if 'off' not in aug:raise ValueError('short training history')
                     self.record([('v10_gap_weights',epoch,aug)])
+                    proof=dict(cutoff=aug['cutoff'],origins=aug['origins'],counter_origins=aug['counter_origins'],defrost_origins=aug['defrost_origins'],membership=aug['recovered_membership'],count_origins=aug['recovered_count_origins'],energy_origins=aug['recovered_energy_origins'],omitted_hours=[u*1000 for u in signature if str(u*1000) not in aug['recovered_membership']])
+                    self.record([('v10_recovered_training_audit',epoch,proof)])
+                    self.rt.g['logging'].info('ADAPTIVE_RC9_V10_TRAINING %s',json.dumps({k:v for k,v in proof.items() if k!='origins'},sort_keys=True))
                     w['augmented']={k:aug[k] for k in ('cutoff','off','count','residual','windows','recovered')}
                     self.publish(gap_fit='ready',gap_windows=aug['windows'],gap_partial=aug['partial'],gap_last=aug['origins'][-1][0]//1000,
                                  gap_counts=aug['count']['n'],gap_repairs=len(aug['repairs']),
