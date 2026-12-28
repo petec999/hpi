@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 RC8 recovered meter history shared with V10 and V11 estimated forecasts; defrost-aware learning; no actuator or setpoint changes.",
-  "main_sha256": "cf8118e20f589b98c3db2b9e6196b526f5e047de849ac62c563aa7785e4b0088",
+  "description": "V11 RC9 shared recovered-history diagnostic thermal prediction and V10/V11 membership audit; no actuator or setpoint changes.",
+  "main_sha256": "ed0b8016ff4996cbae69c34a4282750f30a44744f1b67417b727e19a6a12fd67",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "a4e97ad5df7f018d6ba114a523c87ae828d2f02f7de2e1daedd1565fa3b5f8d3",
-      "new_sha256": "230993302f5057a06199c02747f780aca61d2985e3e9ed7c951966538e38792f"
+      "old_sha256": "230993302f5057a06199c02747f780aca61d2985e3e9ed7c951966538e38792f",
+      "new_sha256": "28a21f92b35c9ef9a8cbce4b82586ce50fceb3def6a7f3667f9f98f5f65ad491"
     }
   ]
 }
