@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "V11 RC9 shared recovered-history diagnostic thermal prediction and V10/V11 membership audit; no actuator or setpoint changes.",
-  "main_sha256": "ed0b8016ff4996cbae69c34a4282750f30a44744f1b67417b727e19a6a12fd67",
+  "description": "G12w off-peak +1 C guarded V9 tariff lease, weekday and all weekend/holiday; ordinary V9 trial and V10/V11 unchanged.",
+  "main_sha256": "f6f8dd995c1b78e9fc64d1535d2025e23a98c2cfbf3160c210b2d51c42ef5c3b",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "230993302f5057a06199c02747f780aca61d2985e3e9ed7c951966538e38792f",
-      "new_sha256": "28a21f92b35c9ef9a8cbce4b82586ce50fceb3def6a7f3667f9f98f5f65ad491"
+      "old_sha256": "28a21f92b35c9ef9a8cbce4b82586ce50fceb3def6a7f3667f9f98f5f65ad491",
+      "new_sha256": "c1a7ee75deb293c95e913e9bab1e767b6133c459c67a6b998b6b60c1b7e7c556"
     }
   ]
 }
