@@ -21,6 +21,9 @@ class Pilot(unittest.TestCase):
         self.tariff_clock=patch(__name__+'._h9_g12w_cheap_until',return_value=None)
         self.tariff_clock.start()
         self.addCleanup(self.tariff_clock.stop)
+        self.peak_clock=patch(__name__+'._h9_g12w_peak_until',return_value=None)
+        self.peak_clock.start()
+        self.addCleanup(self.peak_clock.stop)
         for key,fn in [('time',lambda:self.wall),('monotonic',lambda:self.now)]:
             p=patch.object(time,key,fn)
             p.start()

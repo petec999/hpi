@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "G12w off-peak +1 C guarded V9 tariff lease, weekday and all weekend/holiday; ordinary V9 trial and V10/V11 unchanged.",
-  "main_sha256": "f6f8dd995c1b78e9fc64d1535d2025e23a98c2cfbf3160c210b2d51c42ef5c3b",
+  "description": "G12w guarded off-peak +1 and peak -1 through sole V9 owner; conservative comfort floor, ACK return, preserved archives",
+  "main_sha256": "c3b30c2d5d74056e1a5a63c938165a093e21767ab968aee1c88dd8a291b38c9d",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "28a21f92b35c9ef9a8cbce4b82586ce50fceb3def6a7f3667f9f98f5f65ad491",
-      "new_sha256": "c1a7ee75deb293c95e913e9bab1e767b6133c459c67a6b998b6b60c1b7e7c556"
+      "old_sha256": "c1a7ee75deb293c95e913e9bab1e767b6133c459c67a6b998b6b60c1b7e7c556",
+      "new_sha256": "e7b0c0d50522657997bc1cd9e545687df9f5c6d92a87000f7774d95b0a23c0e8"
     }
   ]
 }

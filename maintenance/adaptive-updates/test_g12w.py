@@ -34,6 +34,7 @@ class Tariff(unittest.TestCase):
     def setUp(self):
         old.Pilot.setUp(self)
         self.tariff_clock.stop()
+        self.peak_clock.stop()
         self.wall=ts(2026,12,29,13)
         self.rt.g['_temp_primary']['intemp']['ts']=self.wall
         self.room=19.4
