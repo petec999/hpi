@@ -17,6 +17,10 @@ class Pilot(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.now=2000.
         self.wall=2000000000.
+        # Regression suite exercises the original non-tariff V9 path.
+        self.tariff_clock=patch(__name__+'._h9_g12w_cheap_until',return_value=None)
+        self.tariff_clock.start()
+        self.addCleanup(self.tariff_clock.stop)
         for key,fn in [('time',lambda:self.wall),('monotonic',lambda:self.now)]:
             p=patch.object(time,key,fn)
             p.start()
