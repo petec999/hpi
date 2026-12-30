@@ -40,7 +40,7 @@ class Tariff(unittest.TestCase):
         self.room=19.4
         self.init()
     def activate(self):
-        self.qualify()
+        self.advance()
         self.cmd.assert_called_once_with('heat',30,'1')
         self.s.target=30
         self.advance()
@@ -60,7 +60,7 @@ class Tariff(unittest.TestCase):
     def test_boundary_and_ack(self):
         self.activate()
         self.rt.g['_temp_primary']['intemp']['ts']=ts(2026,12,29,14,59)
-        self.advance(ts(2026,12,29,15)-15-self.wall)
+        self.advance(ts(2026,12,29,15)-self.wall)
         self.assertEqual(self.j.row['cause'],'tariff_boundary')
         self.assertEqual(self.cmd.call_args.args[1],29)
         self.s.target=29
@@ -75,41 +75,74 @@ class Tariff(unittest.TestCase):
         self.assertEqual(self.j.state,'return')
         self.advance()
         self.assertEqual(self.cmd.call_args.args[1],29)
-    def test_stale(self):
+    def test_stale_is_diagnostic(self):
         self.rt.g['_temp_primary']['intemp']['ts']=self.wall-7300
-        self.qualify()
-        self.cmd.assert_not_called()
-    def test_ceiling(self):
-        self.room=21.3
-        self.qualify()
-        self.cmd.assert_not_called()
-    def test_comfort_return(self):
         self.activate()
-        self.room=21.5
+        self.assertIsNone(self.j.row['room'])
+        self.init()
+        self.assertEqual(self.j.state,'return')
+    def test_ceiling_not_a_gate(self):
+        self.room=24.
+        self.activate()
+    def test_comfort_not_a_return(self):
+        self.activate()
+        self.room=25.
         self.advance()
-        self.assertEqual(self.j.row['cause'],'comfort_ceiling')
-        self.assertEqual(self.cmd.call_args.args[1],29)
+        self.assertEqual(self.j.state,'active')
+        self.assertEqual(self.cmd.call_count,1)
+    def test_water_frequency_preset_independent(self):
+        self.s.hz,self.s.requested_hz=14,48
+        self.s.supply_temp,self.s.return_temp=37,32
+        self.s.mode,self.s.relay='turbo',False
+        self.activate()
+    def test_no_room_sensor(self):
+        with patch.object(self.j,'room_input',side_effect=ValueError):
+            self.activate()
+        self.assertIsNone(self.j.row['room'])
+    def test_no_heater_dependency(self):
+        with patch.object(old._LocalCHMinus,'heater_off',side_effect=AssertionError):
+            self.activate()
+    def test_no_warmup(self):
+        self.j.born=self.now
+        self.activate()
     def test_priority_and_safe_restore(self):
         self.activate()
         with patch.object(self.j,'safe_sample',side_effect=ValueError):self.advance()
         self.assertEqual(self.cmd.call_count,1)
         self.advance()
         self.assertEqual(self.cmd.call_args.args[1],29)
-    def test_no_start_missing_airwell(self):
-        with patch.object(old._LocalCHMinus,'airwell_clear',return_value=False):self.qualify()
-        self.cmd.assert_not_called()
-    def test_native_reclaim_no_fight(self):
+    def test_airwell_not_a_gate(self):
+        with patch.object(old._LocalCHMinus,'airwell_clear',side_effect=AssertionError):self.activate()
+    def test_native_reclaim_reapplies(self):
         self.activate()
         self.s.target=29
         self.advance(35)
         self.assertEqual(self.j.row['tariff_trials'][-1]['result'],'native_base')
-        self.advance(901)
-        self.qualify()
+        self.advance(3)
         self.assertEqual(self.cmd.call_count,1)
-    def test_peak_no_tariff(self):
-        self.wall=ts(2026,12,29,15)
-        self.j.fit_state='unavailable'
-        self.qualify()
+        self.advance(31)
+        self.assertEqual(self.cmd.call_count,2)
+        self.assertEqual(self.cmd.call_args.args[1],30)
+    def test_cheap_to_peak_no_cooldown(self):
+        self.activate()
+        self.advance(ts(2026,12,29,15)-self.wall)
+        self.assertEqual(self.cmd.call_args.args[1],29)
+        self.s.target=29
+        self.advance(15)
+        self.advance()
+        self.assertEqual(self.cmd.call_args.args[1],28)
+        self.s.target=28
+        self.advance()
+        self.assertEqual(self.j.tariff_status()['confirmed_target'],28)
+    def test_no_external_override(self):
+        self.s.target=31
+        self.advance()
+        self.cmd.assert_not_called()
+        self.s.target=29
+        self.activate()
+    def test_native_priority_blocks(self):
+        with patch.object(self.j,'safe_sample',side_effect=ValueError):
+            self.advance()
         self.cmd.assert_not_called()
     def test_wrong_site(self):
         self.rt._band6_site_matches=lambda:False
@@ -117,7 +150,7 @@ class Tariff(unittest.TestCase):
         self.cmd.assert_not_called()
     def test_no_ack_returns(self):
         self.cmd.return_value=('',False)
-        self.qualify()
+        self.advance()
         self.assertEqual(self.j.state,'return')
         self.s.target=30
         self.advance()

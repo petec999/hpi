@@ -6469,9 +6469,10 @@ class _H9Pilot(_LocalCHLease):
         if (r.get('version')!=1 or type(r.get('done'))!=bool or not isinstance(r.get('trials'),list)
                 or not _ac03_num(r.get('since')) or (not r['done'] and
                 (r.get('sign') not in (-1,1) or type(r.get('base'))!=int
-                 or (not 27<=r['base']<=30)
-                 or not _ac03_num(r.get('start')) or not _ac03_num(r.get('room'))
-                 or (r.get('kind')=='g12w' and (r['sign'] not in (-1,1) or not _ac03_num(r.get('deadline'))
+                 or (not 25<=r['base']<=45 if r.get('kind')=='g12w' else not 27<=r['base']<=30)
+                 or not _ac03_num(r.get('start'))
+                 or (r.get('kind')!='g12w' and not _ac03_num(r.get('room')))
+                 or (r.get('kind')=='g12w' and (not 25<=r['base']+r['sign']<=45 or not _ac03_num(r.get('deadline'))
                      or not r['start']<r['deadline']<=r['start']+10*86400))))):
             raise ValueError('journal_data')
         self.state='observe' if r['done'] else 'return'
@@ -6491,6 +6492,10 @@ class _H9Pilot(_LocalCHLease):
         history=row.get('tariff_trials',[])
         return dict(policy='G12w',owner='v9',cheap=end is not None,cheap_until=end,
                     peak_until=peak,requested_offset=1 if end else -1 if peak else 0,active=owned and self.state=='active',
+                    active_offset=row['sign'] if owned and self.state=='active' else 0,
+                    command_ack=row.get('command_ack') if owned else None,
+                    confirmed=row.get('confirmed') if owned else None,
+                    return_ack=row.get('return_ack') if owned else None,
                     state=self.state if owned else 'observe',reason=self.reason if owned else getattr(self,'tariff_reason','startup'),
                     base=row.get('base') if owned else None,confirmed_target=row['base']+row['sign'] if owned and self.state=='active' else None,
                     deadline=row.get('deadline') if owned else None,last=history[-1] if history else None,
@@ -6836,72 +6841,65 @@ class _H9Pilot(_LocalCHLease):
                 return 'supply_shortfall'
         return None
 
+    def tariff_base_ok(self,base):
+        # Trust the native curve readback, not a second independently timed
+        # outdoor sensor or experimental model. Never invent a base.
+        r=self.rt
+        cfg=r.curve_settings()
+        if not cfg or cfg['mode']!='manual' or not 25<=base<=45:return False
+        pts=_ac03_points(cfg['points'])
+        return pts==tuple(map(float,r.g['hcman'])) and base in pts
+
     def tariff_guard(self,s,base,room,wall,now,starting=False,sign=1):
+        # The tariff is a clock-driven preference, not a comfort/model trial.
+        # safe_sample already enforces fresh native frames, CH enabled,
+        # no native fault, defrost/CWU/frost/service priority or pending write.
         r=self.rt
         if (r.control!='auto' or r.fault is not None or r.resume_requested or r.resume_error
-                or not r._band6_site_matches() or s.mode!='quiet' or not s.relay):
+                or not r._band6_site_matches()):
             return 'owner_or_operation'
-        if not 27<=base<=30 or not self.base_ok(base,wall) or not _LocalCHMinus.heater_off(self) or not _LocalCHMinus.airwell_clear(self,now):
-            return 'base_heater_airwell'
-        checked,_,stamp=self.room_input(wall)
-        if room is None or checked!=room or not _ac03_num(stamp) or not 0<=wall-stamp<=7200:
-            return 'room_missing_or_stale'
-        # A tariff preference may preheat, but cannot overheat the room.
-        if sign>0 and room>=self.PLUS_CEILING-(.3 if starting else 0):return 'comfort_ceiling'
-        # Conservative minus hysteresis, retaining the existing comfort margin.
-        if sign<0:
-            if starting and room<self.FLOOR+.8:return 'comfort_floor'
-            if not starting and (room<=self.FLOOR+.4 or room<=self.row['room']-.299):
-                return 'comfort_floor'
-        idle=s.hz==s.requested_hz==0
-        if not idle and (not s.heating or not 15<=min(s.hz,s.requested_hz)
-                         or max(s.hz,s.requested_hz)>45 or abs(s.hz-s.requested_hz)>3):
-            return 'cycle_or_frequency'
-        if not 15<=s.return_temp<=base+2 or not s.return_temp<=s.supply_temp<base+4:
-            return 'water'
+        if not self.tariff_base_ok(base) or not 25<=base+sign<=45:
+            return 'invalid_native_base_or_target'
         return None
 
     def tariff_start(self,s,base,room,wall,now,end,sign=1):
-        # Use exactly the existing V9 journal, writer, and ACK recovery path.
-        # This is a separate schedule lease, not an ordinary forecast trial.
+        # Only the existing single V9 owner writes; no comfort, Airwell,
+        # heater, water, frequency, warmup or session cooldown gate.
         reason=self.tariff_guard(s,base,room,wall,now,starting=True,sign=sign)
         history=self.row.get('tariff_trials',[])
         prev=history[-1] if history else {}
-        if (s.target!=base or now-self.born<600 or end-wall<210
-                or wall-prev.get('ended',0)<900):reason=reason or 'tariff_wait'
-        # Do not fight the native controller if it reclaimed the same base.
-        if prev.get('deadline')==end and prev.get('base')==base and prev.get('result')=='native_base':
-            reason=reason or 'native_reclaimed'
+        if s.target!=base:reason=reason or 'await_native_base'
+        if end-wall<=5:reason=reason or 'tariff_boundary'
+        # Bound repeated requests when native firmware repeatedly replaces the
+        # target. A new tariff interval or base is never subject to this delay.
+        if (prev.get('deadline')==end and prev.get('base')==base
+                and prev.get('sign')==sign and wall-prev.get('ended',0)<30):
+            reason=reason or 'retry_spacing'
         if reason:
             self.since=None
             self.tariff_reason=reason
             return
-        context=('g12w',base,end,sign)
-        if self.since is None or self.context!=context or now-self.prev>15:
-            self.since,self.context=now,context
-        self.prev=now
-        self.tariff_reason='qualifying'
-        if now-self.since<180:return
         self.save(dict(version=1,since=self.row['since'],trials=self.row['trials'],done=False,
                        tariff_trials=history,ended=self.row.get('ended',0),kind='g12w',deadline=end,
-                       start=wall,room=room,base=base,sign=sign,decision=dict(owner='v9',mode='g12w',selected_sign=sign)))
+                       start=wall,room=room if _ac03_num(room) else None,base=base,sign=sign,
+                       decision=dict(owner='v9',mode='g12w',selected_sign=sign)))
         self.change('return','tariff_prepared')
         self.retries=self.next_try=self.sent=0
-        self.until=now+end-wall-15
+        self.until=now+end-wall
         if self.path.is_symlink() or json.loads(self.path.read_text())!=self.row:
             self.blocked=True
             raise ValueError('journal')
         s2,b2,_=self.safe_sample(time.monotonic())
         wall2=time.time()
-        room2=self.room_input(wall2)[0]
-        if (b2!=base or s2.target!=base or room2!=room or (_h9_g12w_cheap_until(wall2) if sign>0 else _h9_g12w_peak_until(wall2))!=end
-                or end-wall2<30 or self.tariff_guard(s2,b2,room2,wall2,time.monotonic(),starting=True,sign=sign)
+        if (b2!=base or s2.target!=base or
+                (_h9_g12w_cheap_until(wall2) if sign>0 else _h9_g12w_peak_until(wall2))!=end
+                or end-wall2<=5 or self.tariff_guard(s2,b2,None,wall2,time.monotonic(),starting=True,sign=sign)
                 or time.monotonic()-now>2):
-            self.close('preflight_changed',wall2,room2)
+            self.close('preflight_changed',wall2,room)
             return
         self.change('confirm','tariff_issued')
         self.command(base+sign,now)
-
+    
     def close(self,result,wall,room):
         row=self.row
         start=row.get('confirmed')
@@ -6956,10 +6954,10 @@ class _H9Pilot(_LocalCHLease):
         if not self.row['done'] and self.state!='return':
             if tariff:
                 if (now>=self.until or (end if self.row['sign']>0 else peak)!=self.row['deadline'] or wall<self.row['start']
-                        or wall>=self.row['deadline']-15):self.back('tariff_boundary',wall)
+                        or wall>=self.row['deadline']):self.back('tariff_boundary',wall)
             elif now>=self.until or not 0<=wall-self.row['start']<self.DURATION-15:
                 self.back('timeout',wall)
-            elif end is not None and self.row['sign']<0:
+            elif end is not None or peak is not None:
                 self.back('tariff_priority',wall)
         try:
             s,base,stamp=self.safe_sample(now)
@@ -6967,22 +6965,30 @@ class _H9Pilot(_LocalCHLease):
             self.since=self.start_cycle=self.last_idle=None
             if self.row['done']:
                 self.reason='telemetry_or_priority'
+                if end is not None or peak is not None:self.tariff_reason='native_telemetry_or_priority'
             else:
                 self.back('telemetry_or_priority',wall)
             return
-        room,source,stamp_room=self.room_input(wall)
+        try:
+            room,source,stamp_room=self.room_input(wall)
+        except Exception:
+            if not (tariff or end is not None or peak is not None):raise
+            room,source,stamp_room=None,'missing',None
         self.room_snapshot=dict(value=room,source=source,report_age_s=round(wall-stamp_room) if _ac03_num(stamp_room) else None)
         if self.row['done']:
-            if self.disabled or self.blocked:
+            if self.blocked:
                 self.reason='locked'
                 return
-            if end is not None:
-                self.tariff_start(s,base,room,wall,now,end)
+            if end is not None or peak is not None:
+                # A prior external override does not permanently disable a
+                # later tariff interval once the native base owns R101 again.
+                self.tariff_start(s,base,room,wall,now,end if end is not None else peak,
+                                  sign=1 if end is not None else -1)
                 return
-            if peak is not None and room is not None and room>=self.FLOOR+.8:
-                self.tariff_start(s,base,room,wall,now,peak,sign=-1)
+            if self.disabled:
+                self.reason='locked'
                 return
-            self.tariff_reason='comfort_floor' if peak is not None else 'schedule_unavailable'
+            self.tariff_reason='schedule_unavailable'
             if isinstance(self.context,tuple) and self.context and self.context[0]=='g12w':self.since=None
             if s.hz==s.requested_hz==0:
                 self.last_idle=now
@@ -7049,13 +7055,13 @@ class _H9Pilot(_LocalCHLease):
                 return
             if now-self.sent<12:
                 return
-            if s.target==base and self.base_ok(base,wall):
+            if s.target==base and (self.tariff_base_ok(base) if tariff else self.base_ok(base,wall)):
                 good=all(self.row.get(k) for k in ('command_ack','confirmed','return_ack'))
                 self.close('base_confirmed' if good else 'native_base',wall,room)
             else:
                 self.close('external_target',wall,room)
             return
-        if base==owned and self.base_ok(base,wall):
+        if base==owned and (self.tariff_base_ok(base) if tariff else self.base_ok(base,wall)):
             self.close('native_base',wall,room)
             return
         if self.state!='return':
@@ -7071,8 +7077,9 @@ class _H9Pilot(_LocalCHLease):
             else:
                 self.back('missing_ack',wall)
         if self.state=='return' and now>=self.next_try:
-            if (self.rt.control!='auto' or self.rt.fault or not self.base_ok(base,wall)
-                    or not _LocalCHMinus.heater_off(self)):
+            if (self.rt.control!='auto' or self.rt.fault
+                    or not (self.tariff_base_ok(base) if tariff else self.base_ok(base,wall))
+                    or (not tariff and not _LocalCHMinus.heater_off(self))):
                 self.reason='wait_safe_restore'
                 return
             self.reason='await_restore'
@@ -7081,7 +7088,10 @@ class _H9Pilot(_LocalCHLease):
     def run(self):
         while True:
             try:
-                _LocalCHMinus.poll_airwell(self,time.monotonic())
+                wall=time.time()
+                if not (getattr(self.rt,'_band6_site_matches',lambda:False)()
+                        and (_h9_g12w_cheap_until(wall) is not None or _h9_g12w_peak_until(wall) is not None)):
+                    _LocalCHMinus.poll_airwell(self,time.monotonic())
                 with self.rt.lock,self.rt.serial_lock:
                     self.step(time.monotonic(),time.time())
             except Exception as exc:
