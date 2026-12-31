@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "G12w weekdays +1/-1, native curve on weekends and Polish holidays",
+  "description": "G12w HA controls, workday offsets and weekend opt-in, V9 single owner",
   "main_sha256": "60aee0cab4db81c5525a909752a6c2b04b0c9ec739913cbd423bf6bc02847406",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
       "old_sha256": "7de9d8042c3e7e06565db66e71d6c427fefa95e7b216cfca60509fa7305a7b18",
-      "new_sha256": "e8c8dd3ca06eddd1601e42831cd50dbb5885ff71f99e3327c13640169c2376d5"
+      "new_sha256": "b3ead2ff37bda970697253f2a6ad6839d9e02812d9c274b600840731fbbc0936"
     }
   ]
 }

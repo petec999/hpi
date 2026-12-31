@@ -6476,7 +6476,7 @@ class _H9Pilot(_LocalCHLease):
         r=self.row
         if (r.get('version')!=1 or type(r.get('done'))!=bool or not isinstance(r.get('trials'),list)
                 or not _ac03_num(r.get('since')) or (not r['done'] and
-                (r.get('sign') not in (-1,1) or type(r.get('base'))!=int
+                (type(r.get('sign'))!=int or r.get('sign') not in ((-3,-2,-1,1,2,3) if r.get('kind')=='g12w' else (-1,1)) or type(r.get('base'))!=int
                  or (not 25<=r['base']<=45 if r.get('kind')=='g12w' else not 27<=r['base']<=30)
                  or not _ac03_num(r.get('start'))
                  or (r.get('kind')!='g12w' and not _ac03_num(r.get('room')))
@@ -6492,14 +6492,64 @@ class _H9Pilot(_LocalCHLease):
         self.decision=None
         self.tariff_reason='startup'
 
+    def g12_read(self,now):
+        if now<getattr(self,'g12_next',0):return
+        self.g12_next=now+12
+        try:
+            root,headers=self.rt._indoor_event._minus_ha_probe
+            entity='sensor.haierpi_g12w_config_v1'
+            with self.rt.g['requests'].get(root+'/api/states/'+entity,headers=headers,
+                    timeout=(1,2),allow_redirects=False) as res:
+                if res.status_code!=200:return
+                data=res.json()
+            if data.get('entity_id')!=entity:return
+            v,a,b,p,m=data['state'].split(':')
+            if (v!='v1' or a not in ('on','off') or b not in ('on','off')
+                    or p not in ('0','1','2','3') or m not in ('0','-1','-2','-3')):return
+            self.g12_config=(a=='on',b=='on',int(p),int(m),now+120)
+        except Exception:
+            pass
+
+    def g12_schedule(self,wall):
+        if not getattr(self.rt,'_band6_site_matches',lambda:False)():return None,None,0
+        a,b,p,m,expiry=getattr(self,'g12_config',(True,False,1,-1,float('inf')))
+        end=_h9_g12w_cheap_until(wall)
+        peak=_h9_g12w_peak_until(wall)
+        if _h9_g12w_free_day(wall) and b:
+            from datetime import datetime,time as dt_time,timedelta
+            from zoneinfo import ZoneInfo
+            tz=ZoneInfo('Europe/Warsaw')
+            end=datetime.combine(datetime.fromtimestamp(wall,tz).date()+timedelta(days=1),dt_time(0),tz).timestamp()
+        return end,peak,(p if end else m if peak else 0) if a and time.monotonic()<expiry else 0
+
+    def g12_publish(self):
+        try:
+            now=time.monotonic()
+            if now<getattr(self,'g12_pub_at',0):return
+            self.g12_pub_at=now+12
+            status=self.tariff_status()
+            stamp,base,target=getattr(self,'g12_sample',(0,None,None))
+            if not 0<=now-stamp<=10:base=target=None
+            offset=None
+            if target is not None:
+                if target==base:offset=0
+                elif status['active'] and target==status['confirmed_target'] and base==status['base']:
+                    offset=target-base
+            msg=json.dumps(dict(at=int(time.time()),base=base,target=target,offset=offset,
+                requested=status['requested_offset'],config_ok=now<self.g12_config[-1]),allow_nan=False)
+            for client in list(self.rt.g.get('services',[])):
+                if client.is_connected():
+                    client.publish('haierpi/g12w/v1/status',msg,qos=0,retain=False)
+        except Exception:
+            pass
+
     def tariff_status(self):
         row=self.row
-        end=_h9_g12w_cheap_until(time.time()) if getattr(self.rt,'_band6_site_matches',lambda:False)() else None
-        peak=_h9_g12w_peak_until(time.time()) if getattr(self.rt,'_band6_site_matches',lambda:False)() else None
+        end,peak,requested=self.g12_schedule(time.time())
         owned=row.get('kind')=='g12w' and not row['done']
         history=row.get('tariff_trials',[])
         return dict(policy='G12w',owner='v9',cheap=end is not None or _h9_g12w_free_day(time.time()),cheap_until=end,
-                    peak_until=peak,requested_offset=1 if end else -1 if peak else 0,active=owned and self.state=='active',
+                    peak_until=peak,requested_offset=requested,active=owned and self.state=='active',
                     active_offset=row['sign'] if owned and self.state=='active' else 0,
                     command_ack=row.get('command_ack') if owned else None,
                     confirmed=row.get('confirmed') if owned else None,
@@ -6900,7 +6950,7 @@ class _H9Pilot(_LocalCHLease):
         s2,b2,_=self.safe_sample(time.monotonic())
         wall2=time.time()
         if (b2!=base or s2.target!=base or
-                (_h9_g12w_cheap_until(wall2) if sign>0 else _h9_g12w_peak_until(wall2))!=end
+                self.g12_schedule(wall2)!=((end,None,sign) if sign>0 else (None,end,sign))
                 or end-wall2<=5 or self.tariff_guard(s2,b2,None,wall2,time.monotonic(),starting=True,sign=sign)
                 or time.monotonic()-now>2):
             self.close('preflight_changed',wall2,room)
@@ -6956,12 +7006,12 @@ class _H9Pilot(_LocalCHLease):
             self.back('missing_ack',time.time())
 
     def step(self,now,wall):
-        end=_h9_g12w_cheap_until(wall) if getattr(self.rt,'_band6_site_matches',lambda:False)() else None
-        peak=_h9_g12w_peak_until(wall) if getattr(self.rt,'_band6_site_matches',lambda:False)() else None
+        end,peak,requested=self.g12_schedule(wall)
+        self.g12_sample=(0,None,None)
         tariff=self.row.get('kind')=='g12w' and not self.row['done']
         if not self.row['done'] and self.state!='return':
             if tariff:
-                if (now>=self.until or (end if self.row['sign']>0 else peak)!=self.row['deadline'] or wall<self.row['start']
+                if (requested!=self.row['sign'] or now>=self.until or (end if self.row['sign']>0 else peak)!=self.row['deadline'] or wall<self.row['start']
                         or wall>=self.row['deadline']):self.back('tariff_boundary',wall)
             elif now>=self.until or not 0<=wall-self.row['start']<self.DURATION-15:
                 self.back('timeout',wall)
@@ -6969,6 +7019,7 @@ class _H9Pilot(_LocalCHLease):
                 self.back('tariff_priority',wall)
         try:
             s,base,stamp=self.safe_sample(now)
+            self.g12_sample=(stamp,base,s.target)
         except Exception:
             self.since=self.start_cycle=self.last_idle=None
             if self.row['done']:
@@ -6980,21 +7031,21 @@ class _H9Pilot(_LocalCHLease):
         try:
             room,source,stamp_room=self.room_input(wall)
         except Exception:
-            if not (tariff or end is not None or peak is not None):raise
+            if not (tariff or end is not None or peak is not None or getattr(self.rt,'_band6_site_matches',lambda:False)()):raise
             room,source,stamp_room=None,'missing',None
         self.room_snapshot=dict(value=room,source=source,report_age_s=round(wall-stamp_room) if _ac03_num(stamp_room) else None)
         if self.row['done']:
             if self.blocked:
                 self.reason='locked'
                 return
-            if end is not None or peak is not None:
+            if requested:
                 # A prior external override does not permanently disable a
                 # later tariff interval once the native base owns R101 again.
                 self.tariff_start(s,base,room,wall,now,end if end is not None else peak,
-                                  sign=1 if end is not None else -1)
+                                  sign=requested)
                 return
             # Keep the native curve on free days. Do not start legacy V9 trials.
-            if getattr(self.rt,'_band6_site_matches',lambda:False)() and _h9_g12w_free_day(wall):
+            if getattr(self.rt,'_band6_site_matches',lambda:False)() and (end or peak or _h9_g12w_free_day(wall)):
                 self.since=self.start_cycle=self.last_idle=None
                 self.tariff_reason=self.reason='native_base_no_offset'
                 return
@@ -7101,12 +7152,14 @@ class _H9Pilot(_LocalCHLease):
     def run(self):
         while True:
             try:
-                wall=time.time()
-                if not (getattr(self.rt,'_band6_site_matches',lambda:False)()
-                        and (_h9_g12w_cheap_until(wall) is not None or _h9_g12w_peak_until(wall) is not None)):
+                if getattr(self.rt,'_band6_site_matches',lambda:False)():
+                    if not hasattr(self,'g12_config'):self.g12_config=(False,False,0,0,0)
+                    self.g12_read(time.monotonic())
+                else:
                     _LocalCHMinus.poll_airwell(self,time.monotonic())
                 with self.rt.lock,self.rt.serial_lock:
                     self.step(time.monotonic(),time.time())
+                self.g12_publish()
             except Exception as exc:
                 self.since=None
                 if self.row['done']:

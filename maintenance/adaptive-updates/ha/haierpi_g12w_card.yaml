@@ -1,0 +1,28 @@
+type: entities
+title: HaierPi · G12w
+show_header_toggle: false
+entities:
+  - entity: input_boolean.haierpi_g12w_wlaczone
+    name: Korekty taryfowe
+  - entity: input_number.haierpi_g12w_tania
+    name: Tania taryfa
+  - entity: input_number.haierpi_g12w_droga
+    name: Droga taryfa
+  - entity: input_boolean.haierpi_g12w_dni_wolne
+    name: Podbicie w weekendy i święta
+  - type: section
+    label: Sterownik
+  - entity: sensor.haierpi_g12w_zlecona
+    name: Wybrana korekta
+  - entity: sensor.haierpi_g12w_korekta
+    name: Potwierdzona korekta
+  - entity: sensor.haierpi_g12w_baza
+    name: Krzywa bazowa
+  - entity: sensor.haierpi_g12w_r101
+    name: Nastawa pompy
+  - type: section
+    label: Bieżący miesiąc
+  - entity: sensor.haierpi_g12w_udzial_poza_szczytem_biezacy_miesiac
+    name: Poza szczytem
+  - entity: sensor.haierpi_g12w_udzial_w_szczycie_biezacy_miesiac
+    name: W szczycie

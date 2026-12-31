@@ -1,0 +1,72 @@
+input_boolean:
+  haierpi_g12w_wlaczone:
+    name: HaierPi G12w korekty
+    icon: mdi:heat-pump
+  haierpi_g12w_dni_wolne:
+    name: HaierPi G12w podbicie w weekendy i święta
+    icon: mdi:calendar-weekend
+input_number:
+  haierpi_g12w_tania:
+    name: HaierPi G12w tania
+    min: 0
+    max: 3
+    step: 1
+    mode: slider
+    unit_of_measurement: °C
+  haierpi_g12w_droga:
+    name: HaierPi G12w droga
+    min: -3
+    max: 0
+    step: 1
+    mode: slider
+    unit_of_measurement: °C
+template:
+  - sensor:
+      - name: HaierPi G12w config v1
+        unique_id: haierpi_g12w_config_v1
+        state: >-
+          {% set a=states('input_boolean.haierpi_g12w_wlaczone') %}
+          {% set b=states('input_boolean.haierpi_g12w_dni_wolne') %}
+          {% set p=states('input_number.haierpi_g12w_tania') %}
+          {% set m=states('input_number.haierpi_g12w_droga') %}
+          {% if a in ['on','off'] and b in ['on','off'] and is_number(p) and is_number(m) %}
+            v1:{{ a }}:{{ b }}:{{ p|int }}:{{ m|int }}
+          {% else %}unavailable{% endif %}
+  - triggers:
+      - trigger: mqtt
+        topic: haierpi/g12w/v1/status
+    sensor:
+      - name: HaierPi G12w raport
+        unique_id: haierpi_g12w_raport
+        state: "{{ trigger.payload_json.at }}"
+        attributes:
+          dane: "{{ trigger.payload_json }}"
+  - sensor:
+      - name: HaierPi G12w Korekta
+        unique_id: haierpi_g12w_offset_v1
+        unit_of_measurement: °C
+        availability: >-
+          {% set d=state_attr('sensor.haierpi_g12w_raport','dane') %}
+          {{ d is mapping and d.get('offset') is number and -10 <= as_timestamp(now())-d.at < 90 }}
+        state: "{{ (state_attr('sensor.haierpi_g12w_raport','dane') or {}).get('offset') }}"
+      - name: HaierPi G12w Baza
+        unique_id: haierpi_g12w_base_v1
+        unit_of_measurement: °C
+        availability: >-
+          {% set d=state_attr('sensor.haierpi_g12w_raport','dane') %}
+          {{ d is mapping and d.get('base') is number and -10 <= as_timestamp(now())-d.at < 90 }}
+        state: "{{ (state_attr('sensor.haierpi_g12w_raport','dane') or {}).get('base') }}"
+      - name: HaierPi G12w R101
+        unique_id: haierpi_g12w_target_v1
+        unit_of_measurement: °C
+        availability: >-
+          {% set d=state_attr('sensor.haierpi_g12w_raport','dane') %}
+          {{ d is mapping and d.get('target') is number and -10 <= as_timestamp(now())-d.at < 90 }}
+        state: "{{ (state_attr('sensor.haierpi_g12w_raport','dane') or {}).get('target') }}"
+      - name: HaierPi G12w Zlecona
+        unique_id: haierpi_g12w_requested_v1
+        unit_of_measurement: °C
+        availability: >-
+          {% set d=state_attr('sensor.haierpi_g12w_raport','dane') %}
+          {{ d is mapping and d.get('requested') is number and -10 <= as_timestamp(now())-d.at < 90 }}
+        state: "{{ (state_attr('sensor.haierpi_g12w_raport','dane') or {}).get('requested') }}"

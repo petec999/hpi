@@ -59,6 +59,55 @@ class Tariff(unittest.TestCase):
         self.assertEqual(self.cmd.call_count,2)
         self.assertEqual(self.j.tariff_status()['requested_offset'],0)
         self.assertEqual(self.j.tariff_reason,'native_base_no_offset')
+    def test_disable_active(self):
+        self.activate()
+        self.j.g12_config=(False,True,3,-3,float('inf'))
+        self.advance(20)
+        self.assertEqual(self.cmd.call_args.args[1],29)
+        self.s.target=29
+        self.advance(20)
+        self.advance(30)
+        self.assertEqual(self.cmd.call_count,2)
+    def test_plus3_change(self):
+        self.j.g12_config=(True,False,3,-2,float('inf'))
+        self.advance()
+        self.assertEqual(self.cmd.call_args.args[1],32)
+        self.s.target=32
+        self.advance()
+        self.assertEqual(self.j.tariff_status()['active_offset'],3)
+        self.j.g12_config=(True,False,2,-2,float('inf'))
+        self.advance(20)
+        self.assertEqual(self.cmd.call_args.args[1],29)
+        self.s.target=29
+        self.advance(20)
+        self.advance()
+        self.assertEqual(self.cmd.call_args.args[1],31)
+    def test_peak3(self):
+        self.wall=ts(2026,12,29,17)
+        self.j.g12_config=(True,False,2,-3,float('inf'))
+        self.advance()
+        self.assertEqual(self.cmd.call_args.args[1],26)
+    def test_free_on(self):
+        self.wall=ts(2027,1,1,10)
+        self.j.g12_config=(True,True,2,-3,float('inf'))
+        self.advance()
+        self.assertEqual(self.cmd.call_args.args[1],31)
+    def test_zero_and_expiry(self):
+        for cfg in [(True,True,0,-1,float('inf')),(True,True,2,-1,0)]:
+            self.j.g12_config=cfg
+            self.advance()
+            self.cmd.assert_not_called()
+    def test_config(self):
+        from unittest.mock import MagicMock
+        req=self.rt.g['requests']=MagicMock()
+        self.rt._indoor_event=MagicMock()
+        self.rt._indoor_event._minus_ha_probe=('http://localhost',{})
+        res=req.get.return_value.__enter__.return_value
+        res.status_code=200
+        for i,state in enumerate(['v1:on:off:2:-3','v1:on:on:4:-3','v1:on:on:1:2']):
+            res.json.return_value=dict(entity_id='sensor.haierpi_g12w_config_v1',state=state)
+            self.j.g12_read(100+i*30)
+            self.assertEqual(self.j.g12_config,(True,False,2,-3,220))
     def test_normal_idle(self):
         self.s.hz=self.s.requested_hz=0
         self.s.heating=False
