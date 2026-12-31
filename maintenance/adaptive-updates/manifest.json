@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "G12w clock-driven +1/-1 via sole V9 owner, no Airwell/comfort/water/frequency trial gates, automatic retry; native priority/ACK preserved",
-  "main_sha256": "ccca083d3441e5b673e3d03ace838b8518d9cffdf350fc2644032da28c79f21b",
+  "description": "G12w weekdays +1/-1, native curve on weekends and Polish holidays",
+  "main_sha256": "60aee0cab4db81c5525a909752a6c2b04b0c9ec739913cbd423bf6bc02847406",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "e7b0c0d50522657997bc1cd9e545687df9f5c6d92a87000f7774d95b0a23c0e8",
-      "new_sha256": "7de9d8042c3e7e06565db66e71d6c427fefa95e7b216cfca60509fa7305a7b18"
+      "old_sha256": "7de9d8042c3e7e06565db66e71d6c427fefa95e7b216cfca60509fa7305a7b18",
+      "new_sha256": "e8c8dd3ca06eddd1601e42831cd50dbb5885ff71f99e3327c13640169c2376d5"
     }
   ]
 }

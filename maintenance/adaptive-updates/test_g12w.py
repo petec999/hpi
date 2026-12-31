@@ -12,18 +12,14 @@ class Calendar(unittest.TestCase):
         for h,mi,expected in [(5,59,6),(6,0,None),(12,59,None),(13,0,15),(14,59,15),(15,0,None),(21,59,None)]:
             with self.subTest(h=h,mi=mi):self.assertEqual(cheap(ts(2026,12,29,h,mi)),ts(2026,12,29,expected) if expected else None)
         self.assertEqual(cheap(ts(2026,12,29,22)),ts(2026,12,30,6))
-    def test_weekend(self):
-        for stamp in [ts(2027,1,8,22),ts(2027,1,9,13),ts(2027,1,10,15),ts(2027,1,11,5,59)]:
-            self.assertEqual(cheap(stamp),ts(2027,1,11,6))
-        self.assertIsNone(cheap(ts(2027,1,11,6)))
-    def test_holidays(self):
-        self.assertEqual(cheap(ts(2026,12,23,22)),ts(2026,12,28,6))
-        self.assertEqual(cheap(ts(2027,1,1,15)),ts(2027,1,4,6))
-        self.assertEqual(cheap(ts(2027,3,28,14)),ts(2027,3,30,6))
-        self.assertEqual(cheap(ts(2027,5,27,14)),ts(2027,5,28,6))
-    def test_dst(self):
-        for fold in (0,1):self.assertEqual(cheap(ts(2027,10,31,2,30,fold)),ts(2027,11,2,6))
-        self.assertEqual(cheap(ts(2027,3,28,3,30)),ts(2027,3,30,6))
+    def test_free_days(self):
+        for day in [(2026,12,24),(2027,1,1),(2027,1,2),(2027,1,3),(2027,3,28),(2027,3,29),(2027,5,27),(2027,10,31)]:
+            for h in range(24):
+                self.assertIsNone(cheap(ts(*day,h)))
+                self.assertIsNone(old._h9_g12w_peak_until(ts(*day,h)))
+        self.assertEqual(cheap(ts(2026,12,31,22)),ts(2027,1,1,0))
+        self.assertEqual(cheap(ts(2027,1,8,22)),ts(2027,1,9,0))
+        self.assertEqual(cheap(ts(2027,1,4,0)),ts(2027,1,4,6))
     def test_clock_fail_closed(self):
         self.assertIsNone(cheap(float('nan')))
         with patch('zoneinfo.ZoneInfo',side_effect=KeyError):self.assertIsNone(cheap(ts(2026,12,29,13)))
@@ -52,6 +48,17 @@ class Tariff(unittest.TestCase):
         self.assertEqual(self.cmd.call_count,1)
         self.assertEqual(len(self.j.row['trials']),0)
         self.assertTrue(self.j.tariff_status()['active'])
+    def test_free_day_return(self):
+        self.wall=ts(2026,12,31,23,59)
+        self.activate()
+        self.advance(65)
+        self.assertEqual(self.cmd.call_args.args[1],29)
+        self.s.target=29
+        self.advance(15)
+        self.advance(600)
+        self.assertEqual(self.cmd.call_count,2)
+        self.assertEqual(self.j.tariff_status()['requested_offset'],0)
+        self.assertEqual(self.j.tariff_reason,'native_base_no_offset')
     def test_normal_idle(self):
         self.s.hz=self.s.requested_hz=0
         self.s.heating=False

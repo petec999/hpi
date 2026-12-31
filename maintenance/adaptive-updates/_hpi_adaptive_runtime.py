@@ -6395,8 +6395,18 @@ def _h9_g12w_holiday(day):
     return (day-easter).days in (0,1,49,60)
 
 
+def _h9_g12w_free_day(wall):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        d=datetime.fromtimestamp(wall,ZoneInfo('Europe/Warsaw')).date()
+        return d.weekday()>=5 or _h9_g12w_holiday(d)
+    except (ValueError,TypeError,OverflowError,OSError,KeyError):
+        return True
+
+
 def _h9_g12w_cheap_until(wall):
-    """End of contiguous TAURON G12w off-peak interval, Warsaw civil time.
+    """End of working-day G12w boost interval, Warsaw civil time.
     No guessed local timezone. Unavailable zone or invalid clock fails closed.
     """
     from datetime import datetime, time as dt_time, timedelta
@@ -6407,14 +6417,12 @@ def _h9_g12w_cheap_until(wall):
         x=datetime.fromtimestamp(wall,tz)
         day=x.date()
         holiday=lambda d:d.weekday()>=5 or _h9_g12w_holiday(d)
-        if not holiday(day):
-            if 13<=x.hour<15:return datetime.combine(day,dt_time(15),tz).timestamp()
-            if x.hour<6:return datetime.combine(day,dt_time(6),tz).timestamp()
-            if x.hour<22:return None
-            day+=timedelta(days=1)
-        for _ in range(10):
-            if not holiday(day):return datetime.combine(day,dt_time(6),tz).timestamp()
-            day+=timedelta(days=1)
+        if holiday(day):return None
+        if 13<=x.hour<15:return datetime.combine(day,dt_time(15),tz).timestamp()
+        if x.hour<6:return datetime.combine(day,dt_time(6),tz).timestamp()
+        if x.hour<22:return None
+        tomorrow=day+timedelta(days=1)
+        return datetime.combine(tomorrow,dt_time(0 if holiday(tomorrow) else 6),tz).timestamp()
     except (ValueError,TypeError,OverflowError,OSError,KeyError):
         return None
     return None
@@ -6490,7 +6498,7 @@ class _H9Pilot(_LocalCHLease):
         peak=_h9_g12w_peak_until(time.time()) if getattr(self.rt,'_band6_site_matches',lambda:False)() else None
         owned=row.get('kind')=='g12w' and not row['done']
         history=row.get('tariff_trials',[])
-        return dict(policy='G12w',owner='v9',cheap=end is not None,cheap_until=end,
+        return dict(policy='G12w',owner='v9',cheap=end is not None or _h9_g12w_free_day(time.time()),cheap_until=end,
                     peak_until=peak,requested_offset=1 if end else -1 if peak else 0,active=owned and self.state=='active',
                     active_offset=row['sign'] if owned and self.state=='active' else 0,
                     command_ack=row.get('command_ack') if owned else None,
@@ -6984,6 +6992,11 @@ class _H9Pilot(_LocalCHLease):
                 # later tariff interval once the native base owns R101 again.
                 self.tariff_start(s,base,room,wall,now,end if end is not None else peak,
                                   sign=1 if end is not None else -1)
+                return
+            # Keep the native curve on free days. Do not start legacy V9 trials.
+            if getattr(self.rt,'_band6_site_matches',lambda:False)() and _h9_g12w_free_day(wall):
+                self.since=self.start_cycle=self.last_idle=None
+                self.tariff_reason=self.reason='native_base_no_offset'
                 return
             if self.disabled:
                 self.reason='locked'
