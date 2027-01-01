@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "G12w HA controls, workday offsets and weekend opt-in, V9 single owner",
-  "main_sha256": "60aee0cab4db81c5525a909752a6c2b04b0c9ec739913cbd423bf6bc02847406",
+  "description": "CH thermostat R101 echo and temporary slider target until next base or G12w change",
+  "main_sha256": "918e7c376e31e541b76a485716b28381478205c70404f103f9e0e19fd61f926d",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "7de9d8042c3e7e06565db66e71d6c427fefa95e7b216cfca60509fa7305a7b18",
-      "new_sha256": "b3ead2ff37bda970697253f2a6ad6839d9e02812d9c274b600840731fbbc0936"
+      "old_sha256": "b3ead2ff37bda970697253f2a6ad6839d9e02812d9c274b600840731fbbc0936",
+      "new_sha256": "5ac50c83b184d2e388259fc9c7c396f70fe0068b87116a806705d46040887c0f"
     }
   ]
 }

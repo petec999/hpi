@@ -6476,7 +6476,7 @@ class _H9Pilot(_LocalCHLease):
         r=self.row
         if (r.get('version')!=1 or type(r.get('done'))!=bool or not isinstance(r.get('trials'),list)
                 or not _ac03_num(r.get('since')) or (not r['done'] and
-                (type(r.get('sign'))!=int or r.get('sign') not in ((-3,-2,-1,1,2,3) if r.get('kind')=='g12w' else (-1,1)) or type(r.get('base'))!=int
+                ((not _ac03_num(r.get('sign')) or not 0<abs(r['sign'])<=20 or r['sign']*2!=int(r['sign']*2) if r.get('kind')=='g12w' and r.get('manual_ch') is True else type(r.get('sign'))!=int or r.get('sign') not in ((-3,-2,-1,1,2,3) if r.get('kind')=='g12w' else (-1,1))) or type(r.get('base'))!=int
                  or (not 25<=r['base']<=45 if r.get('kind')=='g12w' else not 27<=r['base']<=30)
                  or not _ac03_num(r.get('start'))
                  or (r.get('kind')!='g12w' and not _ac03_num(r.get('room')))
@@ -6491,6 +6491,98 @@ class _H9Pilot(_LocalCHLease):
         self.outcome=None
         self.decision=None
         self.tariff_reason='startup'
+
+    def ch_curve_mode(self):
+        return self.rt.g.get('heatingcurve')=='manual' and self.rt._band6_site_matches()
+
+    def ch_actual(self):
+        # Read only the hardware echo, including while the compressor is idle.
+        try:
+            with self.rt.frames_lock:
+                stamp,frame=self.rt.frames['R101']
+                if not 0<=time.monotonic()-stamp<=10:return None
+                value=float(self.rt.g['PyHaier'].GetCHTemp(list(frame)))
+            return value if 6<=value<=55 else None
+        except Exception:
+            return None
+
+    def ch_boundary(self,wall):
+        from datetime import datetime,time as dt_time,timedelta
+        from zoneinfo import ZoneInfo
+        peak=_h9_g12w_peak_until(wall)
+        if peak:return peak
+        tz=ZoneInfo('Europe/Warsaw')
+        x=datetime.fromtimestamp(wall,tz)
+        d=x.date()
+        for i in range(11):
+            if d.weekday()<5 and not _h9_g12w_holiday(d):
+                for h in (6,15):
+                    ts=datetime.combine(d,dt_time(h),tz).timestamp()
+                    if ts>wall:return ts
+            d+=timedelta(days=1)
+        raise ValueError('tariff clock')
+
+    def ch_receive(self,client,userdata,msg):
+        try:
+            if not self.ch_curve_mode():
+                return client.on_message(client,userdata,msg)
+            self.ch_sent=None
+            if msg.retain:return
+            v=float(msg.payload.decode('ascii').strip().replace(',','.'))
+            if not 25<=v<=45:return
+            now=time.monotonic()
+            wall=time.time()
+            stamp,base,target=getattr(self,'g12_sample',(0,None,None))
+            if base is None or target is None or not 0<=now-stamp<=10:return
+            if self.rt.control!='auto' or self.rt.fault is not None:return
+            selected=int(2*v+0.5)/2
+            # The existing discovery card can emit +/-0.1 for a single tap.
+            if selected==target and 0.09<=abs(v-target)<=0.11:
+                selected=target+(0.5 if v>target else -0.5)
+            if 25<=selected<=45:
+                self.ch_pending=(now,base,selected,wall,self.ch_boundary(wall))
+        except Exception:
+            return
+
+    def ch_link(self):
+        g=self.rt.g
+        if not hasattr(self,'ch_pub'):
+            pub=g.get('queue_pub')
+            if not callable(pub):return
+            self.ch_pub=pub
+            def actual_pub(dtopic,value):
+                if dtopic=='settemp' and self.ch_curve_mode():
+                    value=self.ch_actual()
+                    if value is None:return
+                return pub(dtopic,value)
+            g['queue_pub']=actual_pub
+        clients=list(g.get('services',[]))
+        for cl in clients:
+            if getattr(cl,'_hpi_ch_owner',None) is self:continue
+            topic=cl._client_id.decode()+'/ch/target_temp/set'
+            cl.message_callback_add(topic,self.ch_receive)
+            cl._hpi_ch_owner=self
+        if not self.ch_curve_mode():
+            self.ch_hold=self.ch_pending=self.ch_sent=None
+            return
+        v=self.ch_actual()
+        last=getattr(self,'ch_sent',None)
+        if v is not None and (not last or last[0]!=v or time.monotonic()-last[1]>=30):
+            self.ch_pub('settemp',v)
+            self.ch_sent=(v,time.monotonic())
+
+    def ch_process(self,base,wall,now):
+        pending=getattr(self,'ch_pending',None)
+        if pending and now-pending[0]>=0.65:
+            if self.ch_pending is pending:self.ch_pending=None
+            t,b,v,start,end=pending
+            if (0<=now-t<10 and b==base and start<=wall<end and self.ch_curve_mode()
+                    and self.tariff_base_ok(base) and self.rt.control=='auto'
+                    and not self.rt.fault and not self.blocked):
+                self.ch_hold=(b,v,start,end)
+        hold=getattr(self,'ch_hold',None)
+        if hold and (hold[0]!=base or not hold[2]<=wall<hold[3] or not self.ch_curve_mode()):
+            self.ch_hold=None
 
     def g12_read(self,now):
         if now<getattr(self,'g12_next',0):return
@@ -6512,6 +6604,10 @@ class _H9Pilot(_LocalCHLease):
 
     def g12_schedule(self,wall):
         if not getattr(self.rt,'_band6_site_matches',lambda:False)():return None,None,0
+        hold=getattr(self,'ch_hold',None)
+        if hold and hold[2]<=wall<hold[3] and self.ch_curve_mode():
+            delta=hold[1]-hold[0]
+            return (hold[3],None,delta) if delta>=0 else (None,hold[3],delta)
         a,b,p,m,expiry=getattr(self,'g12_config',(True,False,1,-1,float('inf')))
         end=_h9_g12w_cheap_until(wall)
         peak=_h9_g12w_peak_until(wall)
@@ -6548,7 +6644,8 @@ class _H9Pilot(_LocalCHLease):
         end,peak,requested=self.g12_schedule(time.time())
         owned=row.get('kind')=='g12w' and not row['done']
         history=row.get('tariff_trials',[])
-        return dict(policy='G12w',owner='v9',cheap=end is not None or _h9_g12w_free_day(time.time()),cheap_until=end,
+        return dict(policy='G12w',owner='v9',manual_ch=bool(getattr(self,'ch_hold',None)),
+                    cheap=_h9_g12w_cheap_until(time.time()) is not None or _h9_g12w_free_day(time.time()),cheap_until=_h9_g12w_cheap_until(time.time()),
                     peak_until=peak,requested_offset=requested,active=owned and self.state=='active',
                     active_offset=row['sign'] if owned and self.state=='active' else 0,
                     command_ack=row.get('command_ack') if owned else None,
@@ -6938,7 +7035,7 @@ class _H9Pilot(_LocalCHLease):
             self.tariff_reason=reason
             return
         self.save(dict(version=1,since=self.row['since'],trials=self.row['trials'],done=False,
-                       tariff_trials=history,ended=self.row.get('ended',0),kind='g12w',deadline=end,
+                       tariff_trials=history,ended=self.row.get('ended',0),kind='g12w',deadline=end,manual_ch=bool(getattr(self,'ch_hold',None)),
                        start=wall,room=room if _ac03_num(room) else None,base=base,sign=sign,
                        decision=dict(owner='v9',mode='g12w',selected_sign=sign)))
         self.change('return','tariff_prepared')
@@ -7020,6 +7117,11 @@ class _H9Pilot(_LocalCHLease):
         try:
             s,base,stamp=self.safe_sample(now)
             self.g12_sample=(stamp,base,s.target)
+            self.ch_process(base,wall,now)
+            end,peak,requested=self.g12_schedule(wall)
+            if tariff and self.state!='return' and (requested!=self.row['sign'] or
+                    (end if requested>0 else peak)!=self.row['deadline']):
+                self.back('ch_selection_changed',wall)
         except Exception:
             self.since=self.start_cycle=self.last_idle=None
             if self.row['done']:
@@ -7154,6 +7256,8 @@ class _H9Pilot(_LocalCHLease):
             try:
                 if getattr(self.rt,'_band6_site_matches',lambda:False)():
                     if not hasattr(self,'g12_config'):self.g12_config=(False,False,0,0,0)
+                    try:self.ch_link()
+                    except Exception:self.rt.g['logging'].exception('HaierPi CH MQTT link')
                     self.g12_read(time.monotonic())
                 else:
                     _LocalCHMinus.poll_airwell(self,time.monotonic())
