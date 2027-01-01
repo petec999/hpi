@@ -6579,7 +6579,11 @@ class _H9Pilot(_LocalCHLease):
             if (0<=now-t<10 and b==base and start<=wall<end and self.ch_curve_mode()
                     and self.tariff_base_ok(base) and self.rt.control=='auto'
                     and not self.rt.fault and not self.blocked):
-                self.ch_hold=(b,v,start,end)
+                # Selecting the current scheduled target cancels a previous hold.
+                # Otherwise retain the absolute target through this tariff period.
+                self.ch_hold=None
+                if v!=base+self.g12_schedule(wall)[2]:
+                    self.ch_hold=(b,v,start,end)
         hold=getattr(self,'ch_hold',None)
         if hold and (hold[0]!=base or not hold[2]<=wall<hold[3] or not self.ch_curve_mode()):
             self.ch_hold=None

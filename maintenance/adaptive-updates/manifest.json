@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "description": "CH thermostat R101 echo and temporary slider target until next base or G12w change",
-  "main_sha256": "918e7c376e31e541b76a485716b28381478205c70404f103f9e0e19fd61f926d",
+  "description": "CH thermostat: selecting scheduled target releases manual hold; January calendar tests",
+  "main_sha256": "878c97d57ea460f5c2a1a840be49ddc3f291baa6261814cc8321531a720a721e",
   "modules": [
     {
       "name": "_hpi_adaptive_runtime",
-      "old_sha256": "b3ead2ff37bda970697253f2a6ad6839d9e02812d9c274b600840731fbbc0936",
-      "new_sha256": "5ac50c83b184d2e388259fc9c7c396f70fe0068b87116a806705d46040887c0f"
+      "old_sha256": "5ac50c83b184d2e388259fc9c7c396f70fe0068b87116a806705d46040887c0f",
+      "new_sha256": "35feee1ab6b950f9d49c4ad42c517c98b27fd4291d9f48dfde2e8f478afbb78d"
     }
   ]
 }

@@ -81,3 +81,29 @@ class Slider(unittest.TestCase):
     def test_tap(self):
         self.choose(29.1)
         self.cmd.assert_called_once_with('heat',29.5,'1')
+    def test_select_scheduled_to_resume(self):
+        self.choose(28)
+        self.s.target=28
+        self.advance()
+        self.choose(29)
+        self.assertIsNone(self.j.ch_hold)
+        self.assertEqual(self.j.g12_schedule(ts(2027,1,4,0))[2],1)
+    def test_select_peak_to_resume(self):
+        self.wall=ts(2027,1,4,7)
+        self.j.g12_config=(True,False,1,-2,float('inf'))
+        self.choose(30)
+        self.s.target=30
+        self.advance()
+        self.choose(27)
+        self.assertIsNone(self.j.ch_hold)
+        self.assertEqual(self.j.g12_schedule(self.wall)[2],-2)
+    def test_january(self):
+        self.j.g12_config=(True,False,1,-2,float('inf'))
+        counts={0:0,1:0,-2:0}
+        for day in range(1,32):
+            for h in range(24):
+                val=self.j.g12_schedule(ts(2027,1,day,h))[2]
+                expected=0 if day in (1,2,3,6,9,10,16,17,23,24,30,31) else 1 if h<6 or 13<=h<15 or h>=22 else -2
+                self.assertEqual(val,expected,(day,h))
+                counts[val]+=1
+        self.assertEqual(counts,{0:288,1:190,-2:266})
